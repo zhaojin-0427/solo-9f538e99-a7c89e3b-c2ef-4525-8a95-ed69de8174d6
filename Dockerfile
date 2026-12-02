@@ -16,7 +16,7 @@ COPY app ./app
 COPY scripts ./scripts
 
 RUN mkdir -p /data
-ENV RACE_DB=/data/race.db \
+ENV RULING_DB=/data/ruling.db \
     SEED_DEMO=1
 
 EXPOSE 8000

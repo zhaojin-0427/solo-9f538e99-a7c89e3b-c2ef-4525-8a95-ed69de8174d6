@@ -1,33 +1,35 @@
 services:
-  race-api:
+  ruling-api:
     build: .
-    image: solo-recall-api:latest
-    container_name: solo-recall-api
+    image: solo-start-ruling-api:latest
+    container_name: solo-start-ruling-api
     ports:
       - "8000:8000"
     environment:
       # SQLite 数据库放在命名卷中，容器重建后数据保留
-      RACE_DB: /data/race.db
-      # 首次启动且库为空时播种一场演示赛（发令时刻=启动时刻，两条示例抢线船）
+      RULING_DB: /data/ruling.db
+      # 异议受理窗口（秒），默认 20 分钟；核对超时路径时可缩短
+      APPLICATION_WINDOW_SECONDS: "1200"
+      # 首次启动且库为空时播种演示数据（两艘抢线船与示例观察）
       SEED_DEMO: "1"
     volumes:
-      - race-data:/data
+      - ruling-data:/data
     restart: unless-stopped
 
   # 可选：在容器网络内运行端到端核对脚本
   #   docker compose run --rm verify
   verify:
     build: .
-    image: solo-recall-api:latest
+    image: solo-start-ruling-api:latest
     profiles: ["verify"]
     depends_on:
-      race-api:
+      ruling-api:
         condition: service_healthy
     environment:
-      BASE_URL: http://race-api:8000
+      BASE_URL: http://ruling-api:8000
     command: ["python", "scripts/verify_flow.py"]
     # 核对脚本会调用 /api/admin/reset 重置单场数据，故不挂载数据卷、
-    # 直接通过网络访问 race-api；重置的是 race-api 容器内 /data 的库。
+    # 直接通过网络访问 ruling-api；重置的是 ruling-api 容器内 /data 的库。
 
 volumes:
-  race-data:
+  ruling-data:

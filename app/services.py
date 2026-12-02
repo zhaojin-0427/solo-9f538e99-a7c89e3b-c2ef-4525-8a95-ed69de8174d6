@@ -1,33 +1,44 @@
-"""领域服务：名单/观察登记、退回与重新起航判定、降旗条件与凭条。
+"""领域服务：名单/观察、起航裁定通知、异议申请、交班清单。
 
 关键业务规则（对应任务说明）：
-1. 发令时刻 start_time 由 API 登记；观察分 return（船身完全退回起航侧）
-   与 outward（再次向赛道过线）两类，observed_at 允许任意顺序补记。
-2. 某船的重新起航时刻 = 时间上不早于其某条 return 的最早一条 outward。
-   因此倒序补记（先登 outward、后补更早的 return）会立即改变判定。
-3. 确认降旗条件（服务端当前时间为准）：
-   - 发令已满 4 分钟（now - start_time >= 240s）；或
-   - 抢线名单非空且每艘船都至少有一条有效 return 观察。
-   不满足 -> 抛 CONDITIONS_NOT_MET，不写凭条，flag_state 维持 flying。
-4. 首次成功确认写入不可变凭条（含当时名单、全部有效观察与评估快照、
-   服务端入账时间、理由）。之后任何重报（同幂等键 / 已有原凭条）都返回
-   原凭条；之后对名单或观察的更正只影响实时判定，不改写凭条。
-5. 录像批次在单个 BEGIN IMMEDIATE 事务内完成 create/update/delete，
-   任一操作失败整体回滚；批次凭证与原始操作留档。
+1. 成绩员给在列抢线船签发起航裁定通知；通知里的重新起航判定与所据观察
+   必须来自同一份已入账数据——签发在单个 BEGIN IMMEDIATE 事务内完成：
+   读取当前有效观察 -> 计算重启判定 -> 把判定与观察快照一并冻结入账，
+   并发更正无法插入两者之间。通知一旦签发不可变。
+2. 重新起航判定（读时重算，倒序补记/更正后立即变化）：
+   按事件时刻升序检查每条 outward，若存在 observed_at 不晚于它的 return，
+   第一条满足条件的 outward 即重新起航时刻，所据退回取其之前最近一条 return。
+3. 更正名单或观察、另发通知后，旧通知内容与申请期限照旧（通知行不可变，
+   申请期限锚定旧通知的 issued_at）。
+4. 船队凭通知号提交异议：按服务端入账时刻，签发未满受理窗口（默认 20 分钟，
+   严格小于）才受理；每个通知号只收一单（UNIQUE + 事务查重双保险）。
+5. 裁判凭申请号查原通知（响应内嵌通知不可变快照）并办结；重复办结 409。
+6. 交班清单：开单时把当时全部待办（open）申请按受理顺序快照编号、分批返回；
+   中途办结的申请仍留在原清单（清单行不可变），查最新待办须另开新清单；
+   清单与申请均落 SQLite，重启后凭清单号/申请号可续查。
 """
 from __future__ import annotations
 
+import hashlib
 import json
+import os
+import sqlite3
 import uuid
 from collections import defaultdict
+from datetime import timedelta
 from typing import Any
 
 from .db import transaction
 from .errors import ApiError, Conflict, NotFound
-from .schemas import BatchIn, LowerIn, ObservationPatch
+from .schemas import ApplicationCloseIn, ApplicationIn, ObservationPatch
 from .timeutil import now_utc, parse_dt, to_iso
 
-LOWER_TIME_LIMIT_SECONDS = 4 * 60  # 发令满四分钟
+# 异议受理窗口：签发后未满该秒数才受理。题目为 20 分钟；
+# 可用环境变量缩短以便在核对脚本中实测超时拒绝路径（需重启进程生效）。
+APPLICATION_WINDOW_SECONDS = int(os.environ.get("APPLICATION_WINDOW_SECONDS", "1200"))
+
+SHEET_PAGE_LIMIT_DEFAULT = 20
+SHEET_PAGE_LIMIT_MAX = 200
 
 
 def new_id(prefix: str) -> str:
@@ -46,6 +57,15 @@ def require_race(conn) -> dict[str, Any]:
     if race is None:  # init_db 正常会建出，这里仅作防御
         raise NotFound("RACE_NOT_INITIALIZED", "单场比赛尚未初始化")
     return race
+
+
+def _require_active_boat(conn, boat_id: str) -> dict[str, Any]:
+    row = conn.execute(
+        "SELECT * FROM ocs_boats WHERE boat_id = ? AND removed_at IS NULL", (boat_id,)
+    ).fetchone()
+    if row is None:
+        raise ApiError(404, "BOAT_NOT_IN_LIST", f"船 {boat_id} 不在当前抢线名单中")
+    return dict(row)
 
 
 def list_active_ocs(conn) -> list[dict[str, Any]]:
@@ -195,7 +215,6 @@ def _insert_observation(
     observed_at: Any,
     source: str,
     note: str | None,
-    batch_id: str | None,
 ) -> dict[str, Any]:
     """假设调用方已开启事务。"""
     boat_id = boat_id.strip()
@@ -203,14 +222,15 @@ def _insert_observation(
         raise ApiError(422, "INVALID_BOAT_ID", "观察记录缺少船号")
     if kind not in ("return", "outward"):
         raise ApiError(422, "INVALID_KIND", f"观察类型非法: {kind}")
+    _require_active_boat(conn, boat_id)
     stamp = to_iso(parse_dt(observed_at, now_utc()))
     now = to_iso(now_utc())
     obs_id = new_id("obs")
     conn.execute(
         "INSERT INTO observations "
-        "(id, boat_id, kind, observed_at, source, batch_id, note, created_at, updated_at, deleted_at) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)",
-        (obs_id, boat_id, kind, stamp, source, batch_id, note, now, now),
+        "(id, boat_id, kind, observed_at, source, note, created_at, updated_at, deleted_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL)",
+        (obs_id, boat_id, kind, stamp, source, note, now, now),
     )
     return dict(conn.execute("SELECT * FROM observations WHERE id = ?", (obs_id,)).fetchone())
 
@@ -226,7 +246,6 @@ def create_observation(
             observed_at=observed_at,
             source=source,
             note=note,
-            batch_id=None,
         )
 
 
@@ -240,6 +259,8 @@ def update_observation(conn, obs_id: str, patch: ObservationPatch) -> dict[str, 
         ).fetchone()
         if row is None or row["deleted_at"] is not None:
             raise NotFound("OBSERVATION_NOT_FOUND", f"观察记录 {obs_id} 不存在或已删除")
+        if "boat_id" in changes:
+            _require_active_boat(conn, changes["boat_id"].strip())
         sets: list[str] = []
         params: list[Any] = []
         for field in ("boat_id", "kind", "source", "note"):
@@ -268,139 +289,14 @@ def delete_observation(conn, obs_id: str) -> None:
             raise NotFound("OBSERVATION_NOT_FOUND", f"观察记录 {obs_id} 不存在或已删除")
 
 
-def apply_batch(conn, batch: BatchIn) -> dict[str, Any]:
-    """整批补记/改删：单一事务，全部成功才生效。"""
-    batch_id = new_id("bat")
-    applied: dict[str, list[dict[str, Any]]] = {"created": [], "updated": [], "deleted": []}
-    affected_ids: list[str] = []
-
-    with transaction(conn):
-        # 先校验所有 update/delete 目标存在且未删除，避免半批生效。
-        for op in batch.operations:
-            if op.op in ("update", "delete"):
-                row = conn.execute(
-                    "SELECT id, deleted_at FROM observations WHERE id = ?", (op.id,)
-                ).fetchone()
-                if row is None:
-                    raise NotFound(
-                        "BATCH_TARGET_NOT_FOUND",
-                        f"批次中的观察记录 {op.id} 不存在，整批未生效",
-                        details={"batch_id": batch_id, "missing_id": op.id},
-                    )
-                if row["deleted_at"] is not None:
-                    raise Conflict(
-                        "BATCH_TARGET_DELETED",
-                        f"批次中的观察记录 {op.id} 已删除，整批未生效",
-                        details={"batch_id": batch_id, "deleted_id": op.id},
-                    )
-
-        for op in batch.operations:
-            if op.op == "create":
-                obs = _insert_observation(
-                    conn,
-                    boat_id=op.boat_id,
-                    kind=op.kind,
-                    observed_at=op.observed_at,
-                    source=op.source or batch.source,
-                    note=op.note,
-                    batch_id=batch_id,
-                )
-                applied["created"].append(obs)
-                affected_ids.append(obs["id"])
-            elif op.op == "update":
-                changes = op.model_dump(exclude_unset=True, exclude={"op", "id"})
-                sets: list[str] = []
-                params: list[Any] = []
-                for field in ("boat_id", "kind", "source", "note"):
-                    if field in changes:
-                        sets.append(f"{field} = ?")
-                        params.append(changes[field])
-                if "observed_at" in changes:
-                    sets.append("observed_at = ?")
-                    params.append(to_iso(parse_dt(changes["observed_at"])))
-                if sets:
-                    sets.append("updated_at = ?")
-                    params.append(to_iso(now_utc()))
-                    params.append(op.id)
-                    conn.execute(
-                        f"UPDATE observations SET {', '.join(sets)} WHERE id = ?", params
-                    )
-                obs = dict(
-                    conn.execute(
-                        "SELECT * FROM observations WHERE id = ?", (op.id,)
-                    ).fetchone()
-                )
-                applied["updated"].append(obs)
-                affected_ids.append(op.id)
-            else:  # delete
-                now = to_iso(now_utc())
-                conn.execute(
-                    "UPDATE observations SET deleted_at = ?, updated_at = ? "
-                    "WHERE id = ? AND deleted_at IS NULL",
-                    (now, now, op.id),
-                )
-                obs = dict(
-                    conn.execute(
-                        "SELECT * FROM observations WHERE id = ?", (op.id,)
-                    ).fetchone()
-                )
-                applied["deleted"].append(
-                    {"id": op.id, "deleted_at": obs["deleted_at"]}
-                )
-                affected_ids.append(op.id)
-
-        conn.execute(
-            "INSERT INTO observation_batches (batch_id, source, note, ops_count, ops_json, applied_at) "
-            "VALUES (?, ?, ?, ?, ?, ?)",
-            (
-                batch_id,
-                batch.source,
-                batch.note,
-                len(batch.operations),
-                batch.model_dump_json(),
-                to_iso(now_utc()),
-            ),
-        )
-
-    return {
-        "batch_id": batch_id,
-        "ops_count": len(batch.operations),
-        "applied": applied,
-        "affected_ids": affected_ids,
-    }
-
-
-def get_batch(conn, batch_id: str) -> dict[str, Any]:
-    row = conn.execute(
-        "SELECT * FROM observation_batches WHERE batch_id = ?", (batch_id,)
-    ).fetchone()
-    if row is None:
-        raise NotFound("BATCH_NOT_FOUND", f"批次 {batch_id} 不存在")
-    data = dict(row)
-    parsed = json.loads(data.pop("ops_json"))
-    # 入库的是整个 BatchIn 请求；对外只暴露操作列表，同时保留批次级参数
-    data["operations"] = parsed.get("operations", parsed) if isinstance(parsed, dict) else parsed
-    data["request_source"] = parsed.get("source") if isinstance(parsed, dict) else None
-    data["request_note"] = parsed.get("note") if isinstance(parsed, dict) else None
-    return data
-
-
-def list_batches(conn, limit: int = 50) -> list[dict[str, Any]]:
-    rows = conn.execute(
-        "SELECT batch_id, source, note, ops_count, applied_at "
-        "FROM observation_batches ORDER BY applied_at DESC, rowid DESC LIMIT ?",
-        (limit,),
-    ).fetchall()
-    return [dict(r) for r in rows]
-
-
-# ---------------------------------------------------------------- 判定与评估
+# ---------------------------------------------------------------- 重新起航判定
 
 def _restart_from(ret_obs: list[dict[str, Any]], out_obs: list[dict[str, Any]]) -> dict[str, Any] | None:
     """退回后首次向赛道过线。
 
     对每条 outward（按事件时间升序），找时间不晚于它的最近一条 return；
     第一条存在前置 return 的 outward 即重新起航时刻。
+    无任何「退回后过线」则返回 None（不构成重新起航）。
     """
     ret_times = [(parse_dt(o["observed_at"]), o) for o in ret_obs]
     for crossing in out_obs:
@@ -409,24 +305,41 @@ def _restart_from(ret_obs: list[dict[str, Any]], out_obs: list[dict[str, Any]]) 
         if prior:
             _return_dt, return_obs = max(prior, key=lambda item: item[0])
             return {
+                "restarted": True,
                 "restart_at": crossing["observed_at"],
                 "return_at": return_obs["observed_at"],
-                "crossing_observation_id": crossing["id"],
+                "outward_observation_id": crossing["id"],
                 "return_observation_id": return_obs["id"],
             }
     return None
 
 
-def evaluate_recall(conn, race: dict[str, Any] | None = None) -> dict[str, Any]:
-    """按当前名单与有效观察，结合服务端时间计算降旗条件与各船判定。"""
-    race = race or require_race(conn)
-    server_dt = now_utc()
-    server_time = to_iso(server_dt)
+def compute_decision(conn, boat_id: str) -> dict[str, Any]:
+    """基于当前有效观察实时计算某船的重新起航判定。"""
+    boat_obs = list_observations(conn, boat_id=boat_id)
+    ret_obs = sorted(
+        [o for o in boat_obs if o["kind"] == "return"],
+        key=lambda o: (parse_dt(o["observed_at"]), o["created_at"], o["id"]),
+    )
+    out_obs = sorted(
+        [o for o in boat_obs if o["kind"] == "outward"],
+        key=lambda o: (parse_dt(o["observed_at"]), o["created_at"], o["id"]),
+    )
+    restart = _restart_from(ret_obs, out_obs)
+    return {
+        "boat_id": boat_id,
+        "restarted": restart is not None,
+        "restart": restart,
+        "return_count": len(ret_obs),
+        "outward_count": len(out_obs),
+        "observations": boat_obs,
+    }
 
-    start_dt = parse_dt(race["start_time"]) if race.get("start_time") else None
-    elapsed = (server_dt - start_dt).total_seconds() if start_dt is not None else None
-    time_met = elapsed is not None and elapsed >= LOWER_TIME_LIMIT_SECONDS
 
+def evaluate_recall(conn) -> dict[str, Any]:
+    """成绩员视图：当前在列各船的实时重新起航判定。"""
+    server_time = to_iso(now_utc())
+    race = get_race(conn)
     boats = list_active_ocs(conn)
     obs_rows = list_observations(conn)
     by_boat: dict[str, list[dict[str, Any]]] = defaultdict(list)
@@ -434,7 +347,6 @@ def evaluate_recall(conn, race: dict[str, Any] | None = None) -> dict[str, Any]:
         by_boat[obs["boat_id"]].append(obs)
 
     boat_reports: list[dict[str, Any]] = []
-    not_returned: list[str] = []
     for boat in boats:
         bid = boat["boat_id"]
         boat_obs = by_boat.get(bid, [])
@@ -446,331 +358,443 @@ def evaluate_recall(conn, race: dict[str, Any] | None = None) -> dict[str, Any]:
             [o for o in boat_obs if o["kind"] == "outward"],
             key=lambda o: (parse_dt(o["observed_at"]), o["created_at"], o["id"]),
         )
-        returned = len(ret_obs) > 0
-        if not returned:
-            not_returned.append(bid)
         restart = _restart_from(ret_obs, out_obs)
         boat_reports.append(
             {
                 "boat_id": bid,
                 "note": boat.get("note"),
                 "added_at": boat.get("added_at"),
-                "returned": returned,
                 "return_count": len(ret_obs),
+                "outward_count": len(out_obs),
                 "first_return_at": ret_obs[0]["observed_at"] if ret_obs else None,
-                "last_return_at": ret_obs[-1]["observed_at"] if ret_obs else None,
-                "return_observations": [
-                    {
-                        "id": o["id"],
-                        "observed_at": o["observed_at"],
-                        "source": o["source"],
-                        "batch_id": o["batch_id"],
-                        "note": o["note"],
-                    }
-                    for o in ret_obs
-                ],
                 "restart": restart,
             }
         )
-
-    all_returned = len(boats) > 0 and not not_returned
     return {
         "server_time": server_time,
-        "start_time": race.get("start_time"),
-        "elapsed_seconds": round(elapsed, 3) if elapsed is not None else None,
-        "time_limit_seconds": LOWER_TIME_LIMIT_SECONDS,
-        "time_condition_met": bool(time_met),
-        "ocs_boat_count": len(boats),
-        "all_returned_condition_met": bool(all_returned),
-        "conditions_met": bool(time_met or all_returned),
-        "not_returned": not_returned,
+        "start_time": race.get("start_time") if race else None,
+        "application_window_seconds": APPLICATION_WINDOW_SECONDS,
+        "boat_count": len(boats),
         "boats": boat_reports,
     }
 
 
-# ---------------------------------------------------------------- 降旗凭条
-
-def _log_attempt(
-    conn,
-    *,
-    outcome: str,
-    idempotency_key: str | None,
-    reason: str | None,
-    detail: Any,
-    receipt_id: str | None,
-) -> None:
-    conn.execute(
-        "INSERT INTO flag_attempts "
-        "(at, outcome, idempotency_key, reason, detail_json, receipt_id) "
-        "VALUES (?, ?, ?, ?, ?, ?)",
-        (
-            to_iso(now_utc()),
-            outcome,
-            idempotency_key,
-            reason,
-            json.dumps(detail, ensure_ascii=False, default=str),
-            receipt_id,
-        ),
-    )
+def _dataset_fingerprint(obs_rows: list[dict[str, Any]]) -> str:
+    """对一份观察数据集计算短指纹，便于核对通知所据数据版本。"""
+    canonical = [
+        {
+            "id": o["id"],
+            "boat_id": o["boat_id"],
+            "kind": o["kind"],
+            "observed_at": o["observed_at"],
+            "source": o["source"],
+        }
+        for o in obs_rows
+    ]
+    blob = json.dumps(canonical, ensure_ascii=False, sort_keys=True)
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:16]
 
 
-def receipt_to_dict(row: dict[str, Any]) -> dict[str, Any]:
+# ---------------------------------------------------------------- 起航裁定通知
+
+def notice_to_dict(row: dict[str, Any]) -> dict[str, Any]:
     data = dict(row)
-    data["reason_detail"] = json.loads(data.pop("reason_detail"))
+    data["restarted"] = bool(data["restarted"])
+    data["basis_observation_ids"] = json.loads(data.pop("basis_observation_ids"))
     data["snapshot"] = json.loads(data.pop("snapshot_json"))
     return data
 
 
-def get_receipt(conn, receipt_id: str) -> dict[str, Any]:
+def _issue_one_notice(conn, boat: dict[str, Any], note: str | None, now_iso: str) -> dict[str, Any]:
+    """假设调用方已开启事务；读取-判定-快照入账在同一事务内完成。"""
+    bid = boat["boat_id"]
+    decision = compute_decision(conn, bid)
+    obs_rows = decision["observations"]
+    restart = decision["restart"]
+    fingerprint = _dataset_fingerprint(obs_rows)
+    # 受理期限 = 签发入账时刻 + 窗口（仅展示用；受理判定实时按窗口计算）
+    deadline_dt = parse_dt(now_iso) + timedelta(seconds=APPLICATION_WINDOW_SECONDS)
+    deadline_iso = to_iso(deadline_dt)
+
+    basis_ids: list[str] = []
+    if restart is not None:
+        basis_ids = [restart["return_observation_id"], restart["outward_observation_id"]]
+
+    snapshot = {
+        "rule": "通知不可变：重启判定与所据观察为签发事务内读到的同一份有效数据；之后更正不影响本通知",
+        "boat": {"boat_id": bid, "note": boat.get("note"), "added_at": boat.get("added_at")},
+        "issued_at": now_iso,
+        "application_window_seconds": APPLICATION_WINDOW_SECONDS,
+        "application_deadline": deadline_iso,
+        "dataset_fingerprint": fingerprint,
+        "decision": {
+            "restarted": decision["restarted"],
+            "restart": restart,
+            "return_count": decision["return_count"],
+            "outward_count": decision["outward_count"],
+        },
+        "observations": obs_rows,
+        "issue_note": note,
+    }
+
+    notice_id = new_id("ntc")
+    conn.execute(
+        "INSERT INTO notices "
+        "(id, boat_id, issued_at, application_deadline, restarted, restart_at, return_at, "
+        " outward_observation_id, return_observation_id, basis_observation_ids, "
+        " dataset_fingerprint, snapshot_json, created_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            notice_id,
+            bid,
+            now_iso,
+            deadline_iso,
+            1 if restart is not None else 0,
+            restart["restart_at"] if restart else None,
+            restart["return_at"] if restart else None,
+            restart["outward_observation_id"] if restart else None,
+            restart["return_observation_id"] if restart else None,
+            json.dumps(basis_ids, ensure_ascii=False),
+            fingerprint,
+            json.dumps(snapshot, ensure_ascii=False, default=str),
+            now_iso,
+        ),
+    )
+    row = conn.execute("SELECT * FROM notices WHERE id = ?", (notice_id,)).fetchone()
+    return notice_to_dict(dict(row))
+
+
+def issue_notices(conn, boat_id: str | None, note: str | None) -> list[dict[str, Any]]:
+    """签发起航裁定通知。指定船号面向单船；省略则面向当前在列全部抢线船。
+
+    另发通知只新增行，从不覆盖旧通知；旧通知的内容与申请期限保持不变。
+    """
+    now_iso = to_iso(now_utc())
+    with transaction(conn):
+        if boat_id is not None:
+            boat = _require_active_boat(conn, boat_id.strip())
+            targets = [boat]
+        else:
+            targets = list_active_ocs(conn)
+            if not targets:
+                raise ApiError(
+                    409,
+                    "EMPTY_RECALL_LIST",
+                    "当前抢线名单为空，没有在列船只可签发起航裁定通知",
+                )
+        return [_issue_one_notice(conn, boat, note, now_iso) for boat in targets]
+
+
+def get_notice(conn, notice_id: str) -> dict[str, Any]:
+    row = conn.execute("SELECT * FROM notices WHERE id = ?", (notice_id,)).fetchone()
+    if row is None:
+        raise NotFound("NOTICE_NOT_FOUND", f"起航裁定通知 {notice_id} 不存在")
+    return notice_to_dict(dict(row))
+
+
+def list_notices(conn, *, boat_id: str | None = None) -> list[dict[str, Any]]:
+    if boat_id is not None:
+        rows = conn.execute(
+            "SELECT * FROM notices WHERE boat_id = ? ORDER BY issued_at ASC, id ASC",
+            (boat_id,),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT * FROM notices ORDER BY issued_at ASC, id ASC"
+        ).fetchall()
+    return [notice_to_dict(dict(r)) for r in rows]
+
+
+# ---------------------------------------------------------------- 异议申请
+
+def _application_with_notice(conn, row: dict[str, Any]) -> dict[str, Any]:
+    app = dict(row)
+    notice_row = conn.execute(
+        "SELECT * FROM notices WHERE id = ?", (app["notice_id"],)
+    ).fetchone()
+    app["notice"] = notice_to_dict(dict(notice_row)) if notice_row is not None else None
+    return app
+
+
+def submit_application(conn, payload: ApplicationIn) -> dict[str, Any]:
+    """船队凭通知号提交异议。
+
+    - 通知号不存在 -> 404 NOTICE_NOT_FOUND；
+    - 该通知号已有申请 -> 409 APPLICATION_ALREADY_EXISTS（每号只收一单）；
+    - 按服务端入账时刻，签发未满窗口（严格小于）才受理，
+      满窗口 -> 409 APPLICATION_WINDOW_CLOSED，不写申请。
+    """
+    now_dt = now_utc()
+    now_iso = to_iso(now_dt)
+    with transaction(conn):
+        notice_row = conn.execute(
+            "SELECT * FROM notices WHERE id = ?", (payload.notice_id,)
+        ).fetchone()
+        if notice_row is None:
+            raise NotFound("NOTICE_NOT_FOUND", f"起航裁定通知 {payload.notice_id} 不存在")
+
+        existing = conn.execute(
+            "SELECT id FROM applications WHERE notice_id = ?", (payload.notice_id,)
+        ).fetchone()
+        if existing is not None:
+            raise Conflict(
+                "APPLICATION_ALREADY_EXISTS",
+                f"通知 {payload.notice_id} 已有异议申请 {existing['id']}，每号只收一单",
+                details={"notice_id": payload.notice_id, "application_id": existing["id"]},
+            )
+
+        issued_dt = parse_dt(notice_row["issued_at"])
+        elapsed = (now_dt - issued_dt).total_seconds()
+        if elapsed >= APPLICATION_WINDOW_SECONDS:
+            raise Conflict(
+                "APPLICATION_WINDOW_CLOSED",
+                "该通知签发已满受理窗口，异议申请不予受理",
+                details={
+                    "notice_id": payload.notice_id,
+                    "issued_at": notice_row["issued_at"],
+                    "application_deadline": notice_row["application_deadline"],
+                    "server_time": now_iso,
+                    "elapsed_seconds": round(elapsed, 3),
+                    "window_seconds": APPLICATION_WINDOW_SECONDS,
+                },
+            )
+
+        app_id = new_id("apn")
+        try:
+            conn.execute(
+                "INSERT INTO applications "
+                "(id, notice_id, boat_id, statement, submitted_by, submitted_at, status, "
+                " closed_at, resolution, resolution_note, handled_by, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, 'open', NULL, NULL, NULL, NULL, ?, ?)",
+                (
+                    app_id,
+                    notice_row["id"],
+                    notice_row["boat_id"],
+                    payload.statement,
+                    payload.submitted_by,
+                    now_iso,
+                    now_iso,
+                    now_iso,
+                ),
+            )
+        except sqlite3.IntegrityError:
+            # UNIQUE(notice_id) 兜底：极端并发下事务查重之后仍撞键时，按“每号一单”拒绝
+            raise Conflict(
+                "APPLICATION_ALREADY_EXISTS",
+                f"通知 {payload.notice_id} 已有异议申请，每号只收一单",
+                details={"notice_id": payload.notice_id},
+            )
+        row = conn.execute("SELECT * FROM applications WHERE id = ?", (app_id,)).fetchone()
+        return _application_with_notice(conn, dict(row))
+
+
+def get_application(conn, app_id: str) -> dict[str, Any]:
+    """裁判凭申请号查申请及原通知（内嵌不可变通知快照）。"""
+    row = conn.execute("SELECT * FROM applications WHERE id = ?", (app_id,)).fetchone()
+    if row is None:
+        raise NotFound("APPLICATION_NOT_FOUND", f"异议申请 {app_id} 不存在")
+    return _application_with_notice(conn, dict(row))
+
+
+def list_applications(conn, *, status: str | None = None) -> list[dict[str, Any]]:
+    # 受理顺序：submitted_at 升序、同刻按 id
+    if status is not None:
+        rows = conn.execute(
+            "SELECT * FROM applications WHERE status = ? ORDER BY submitted_at ASC, id ASC",
+            (status,),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT * FROM applications ORDER BY submitted_at ASC, id ASC"
+        ).fetchall()
+    return [_application_with_notice(conn, dict(r)) for r in rows]
+
+
+def close_application(conn, app_id: str, payload: ApplicationCloseIn | None) -> dict[str, Any]:
+    """裁判办结申请；已办结的再次办结返回 409，不改变原办结结果。"""
+    now_iso = to_iso(now_utc())
+    with transaction(conn):
+        row = conn.execute(
+            "SELECT * FROM applications WHERE id = ?", (app_id,)
+        ).fetchone()
+        if row is None:
+            raise NotFound("APPLICATION_NOT_FOUND", f"异议申请 {app_id} 不存在")
+        if row["status"] == "closed":
+            raise Conflict(
+                "APPLICATION_ALREADY_CLOSED",
+                f"异议申请 {app_id} 已办结，不能重复办结",
+                details={
+                    "application_id": app_id,
+                    "closed_at": row["closed_at"],
+                    "resolution": row["resolution"],
+                },
+            )
+        resolution = (payload.resolution if payload and payload.resolution else "other")
+        note = payload.resolution_note if payload else None
+        handled_by = payload.handled_by if payload else None
+        conn.execute(
+            "UPDATE applications SET status = 'closed', closed_at = ?, resolution = ?, "
+            "resolution_note = ?, handled_by = ?, updated_at = ? WHERE id = ?",
+            (now_iso, resolution, note, handled_by, now_iso, app_id),
+        )
+        row = conn.execute("SELECT * FROM applications WHERE id = ?", (app_id,)).fetchone()
+        return _application_with_notice(conn, dict(row))
+
+
+# ---------------------------------------------------------------- 交班清单
+
+def _sheet_header(conn, sheet_id: str) -> dict[str, Any]:
     row = conn.execute(
-        "SELECT * FROM lowering_receipts WHERE id = ?", (receipt_id,)
+        "SELECT * FROM handover_sheets WHERE id = ?", (sheet_id,)
     ).fetchone()
     if row is None:
-        raise NotFound("RECEIPT_NOT_FOUND", f"降旗凭条 {receipt_id} 不存在")
-    return receipt_to_dict(dict(row))
+        raise NotFound("SHEET_NOT_FOUND", f"交班清单 {sheet_id} 不存在")
+    return dict(row)
 
 
-def get_original_receipt(conn) -> dict[str, Any] | None:
-    row = conn.execute(
-        "SELECT * FROM lowering_receipts ORDER BY created_at ASC, rowid ASC LIMIT 1"
-    ).fetchone()
-    return receipt_to_dict(dict(row)) if row else None
+def create_handover_sheet(conn, note: str | None) -> dict[str, Any]:
+    """开一份交班清单：把开单瞬间全部待办（open）申请按受理顺序快照编号。
 
-
-def list_receipts(conn) -> list[dict[str, Any]]:
-    rows = conn.execute(
-        "SELECT * FROM lowering_receipts ORDER BY created_at ASC, rowid ASC"
-    ).fetchall()
-    return [receipt_to_dict(dict(r)) for r in rows]
-
-
-def list_attempts(conn, limit: int = 100) -> list[dict[str, Any]]:
-    rows = conn.execute(
-        "SELECT * FROM flag_attempts ORDER BY id DESC LIMIT ?", (limit,)
-    ).fetchall()
-    result = []
-    for r in rows:
-        d = dict(r)
-        if d.get("detail_json"):
-            d["detail"] = json.loads(d.pop("detail_json"))
-        else:
-            d.pop("detail_json", None)
-        result.append(d)
-    return result
-
-
-def confirm_lowering(conn, payload: LowerIn) -> tuple[dict[str, Any], bool]:
-    """确认降旗。返回 (凭条, 是否为重放原凭条)。
-
-    整个查重+评估+入账在 BEGIN IMMEDIATE 事务内完成，保证并发重报
-    不会产生第二条凭条。拒绝路径先落裁定日志再提交，然后抛错。
+    清单行一经写入不再变更；申请之后办结仍留在原清单，实时状态随项返回。
     """
-    key = (payload.idempotency_key or "").strip() or None
-    conn.execute("BEGIN IMMEDIATE")
-    try:
-        # 1) 同幂等键重报 -> 原凭条
-        if key is not None:
-            row = conn.execute(
-                "SELECT * FROM lowering_receipts WHERE idempotency_key = ?", (key,)
-            ).fetchone()
-            if row is not None:
-                _log_attempt(
-                    conn,
-                    outcome="replayed",
-                    idempotency_key=key,
-                    reason=row["reason"],
-                    detail={"via": "idempotency_key", "receipt_id": row["id"]},
-                    receipt_id=row["id"],
-                )
-                conn.execute("COMMIT")
-                return receipt_to_dict(dict(row)), True
+    now_iso = to_iso(now_utc())
+    with transaction(conn):
+        pending = conn.execute(
+            "SELECT * FROM applications WHERE status = 'open' ORDER BY submitted_at ASC, id ASC"
+        ).fetchall()
+        sheet_id = new_id("sht")
+        conn.execute(
+            "INSERT INTO handover_sheets (id, note, item_count, created_at) VALUES (?, ?, ?, ?)",
+            (sheet_id, note, len(pending), now_iso),
+        )
+        for seq, app_row in enumerate(pending, start=1):
+            conn.execute(
+                "INSERT INTO handover_sheet_items "
+                "(sheet_id, seq, application_id, notice_id, boat_id, submitted_at, status_snapshot) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (
+                    sheet_id,
+                    seq,
+                    app_row["id"],
+                    app_row["notice_id"],
+                    app_row["boat_id"],
+                    app_row["submitted_at"],
+                    app_row["status"],
+                ),
+            )
+        header = _sheet_header(conn, sheet_id)
+        items = _list_sheet_items(conn, sheet_id, limit=SHEET_PAGE_LIMIT_DEFAULT, after_seq=0)
+    return {"sheet": header, **items}
 
-        # 2) 单场已有原凭条（任何重报，即使换了键）-> 原凭条，理由与所据观察冻结
-        row = conn.execute(
-            "SELECT * FROM lowering_receipts ORDER BY created_at ASC, rowid ASC LIMIT 1"
+
+def _list_sheet_items(conn, sheet_id: str, *, limit: int, after_seq: int) -> dict[str, Any]:
+    rows = conn.execute(
+        "SELECT i.*, a.status AS current_status, a.closed_at AS current_closed_at, "
+        "       a.resolution AS current_resolution "
+        "FROM handover_sheet_items i "
+        "LEFT JOIN applications a ON a.id = i.application_id "
+        "WHERE i.sheet_id = ? AND i.seq > ? "
+        "ORDER BY i.seq ASC LIMIT ?",
+        (sheet_id, after_seq, limit),
+    ).fetchall()
+    items = [dict(r) for r in rows]
+    # 仅当本页取满且其后确实还有行时才给出游标，末页游标为 null
+    next_cursor = None
+    if len(items) == limit:
+        last_seq = items[-1]["seq"]
+        has_more = conn.execute(
+            "SELECT 1 FROM handover_sheet_items WHERE sheet_id = ? AND seq > ? LIMIT 1",
+            (sheet_id, last_seq),
         ).fetchone()
-        if row is not None:
-            _log_attempt(
-                conn,
-                outcome="replayed",
-                idempotency_key=key,
-                reason=row["reason"],
-                detail={"via": "original_receipt", "receipt_id": row["id"]},
-                receipt_id=row["id"],
-            )
-            conn.execute("COMMIT")
-            return receipt_to_dict(dict(row)), True
+        if has_more is not None:
+            next_cursor = last_seq
+    return {
+        "items": items,
+        "returned": len(items),
+        "limit": limit,
+        "next_cursor": next_cursor,
+    }
 
-        # 3) 首次确认：校验发令时刻
-        race = require_race(conn)
-        if not race.get("start_time"):
-            detail = {"server_time": to_iso(now_utc()), "blocked_reason": "start_time_missing"}
-            _log_attempt(
-                conn,
-                outcome="rejected",
-                idempotency_key=key,
-                reason="RACE_START_NOT_SET",
-                detail=detail,
-                receipt_id=None,
-            )
-            conn.execute("COMMIT")
-            raise ApiError(
-                409,
-                "RACE_START_NOT_SET",
-                "尚未登记发令时刻，无法确认降旗；个别召回旗维持挂旗",
-                details=detail,
-            )
 
-        # 4) 按入账前的当前名单/观察/服务端时间评估条件
-        evaluation = evaluate_recall(conn, race)
-        if not evaluation["conditions_met"]:
-            _log_attempt(
-                conn,
-                outcome="rejected",
-                idempotency_key=key,
-                reason="CONDITIONS_NOT_MET",
-                detail=evaluation,
-                receipt_id=None,
-            )
-            conn.execute("COMMIT")
-            raise ApiError(
-                409,
-                "CONDITIONS_NOT_MET",
-                "降旗条件尚未满足（需发令满 4 分钟，或抢线船全部退回）；请求退回，个别召回旗维持挂旗",
-                details=evaluation,
-            )
+def get_handover_sheet(
+    conn, sheet_id: str, *, limit: int = SHEET_PAGE_LIMIT_DEFAULT, after_seq: int = 0
+) -> dict[str, Any]:
+    header = _sheet_header(conn, sheet_id)
+    page = _list_sheet_items(conn, sheet_id, limit=limit, after_seq=after_seq)
+    return {"sheet": header, **page}
 
-        # 5) 条件满足：生成不可变凭条并把挂旗状态改为 lowered
-        if evaluation["time_condition_met"] and evaluation["all_returned_condition_met"]:
-            reason = "both"
-            reason_summary = "发令已满 4 分钟，且全部抢线船均已退回"
-        elif evaluation["time_condition_met"]:
-            reason = "time_4min"
-            reason_summary = "发令已满 4 分钟（服务端时间为准）"
-        else:
-            reason = "all_returned"
-            reason_summary = "抢线名单中的船只均已登记退回观察"
 
-        receipt_id = new_id("rcp")
-        confirmed_at = evaluation["server_time"]
-        snapshot = {
-            "rule": "降旗以确认入账时的名单、观察和服务端时间为准；此后更正不修改本凭条",
-            "race": {
-                "name": race.get("name"),
-                "start_time": race.get("start_time"),
-                "start_note": race.get("start_note"),
-            },
-            "confirmed_server_time": confirmed_at,
-            "ocs_list": [
-                {
-                    "boat_id": b["boat_id"],
-                    "note": b.get("note"),
-                    "added_at": b.get("added_at"),
-                }
-                for b in list_active_ocs(conn)
-            ],
-            "observations": list_observations(conn),
-            "evaluation": evaluation,
-        }
-        reason_detail = {
-            "reason_code": reason,
-            "summary": reason_summary,
-            "time_condition_met": evaluation["time_condition_met"],
-            "all_returned_condition_met": evaluation["all_returned_condition_met"],
-            "elapsed_seconds": evaluation["elapsed_seconds"],
-            "time_limit_seconds": LOWER_TIME_LIMIT_SECONDS,
-            "not_returned": evaluation["not_returned"],
-        }
-        conn.execute(
-            "INSERT INTO lowering_receipts "
-            "(id, idempotency_key, confirmed_at, reason, reason_detail, snapshot_json, "
-            " requested_by, request_note, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                receipt_id,
-                key,
-                confirmed_at,
-                reason,
-                json.dumps(reason_detail, ensure_ascii=False),
-                json.dumps(snapshot, ensure_ascii=False, default=str),
-                payload.confirmed_by,
-                payload.note,
-                to_iso(now_utc()),
-            ),
-        )
-        conn.execute(
-            "UPDATE race SET flag_state = 'lowered', lowered_at = ?, updated_at = ? WHERE id = 1",
-            (confirmed_at, to_iso(now_utc())),
-        )
-        _log_attempt(
-            conn,
-            outcome="accepted",
-            idempotency_key=key,
-            reason=reason,
-            detail=reason_detail,
-            receipt_id=receipt_id,
-        )
-        conn.execute("COMMIT")
-        return get_receipt(conn, receipt_id), False
-    except ApiError:
-        # 拒绝分支已自行 COMMIT 裁定日志；直接向上抛
-        raise
-    except Exception:
-        try:
-            conn.execute("ROLLBACK")
-        except Exception:
-            pass
-        raise
+def list_handover_sheets(conn, limit: int = 50) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        "SELECT * FROM handover_sheets ORDER BY created_at DESC, id DESC LIMIT ?",
+        (limit,),
+    ).fetchall()
+    return [dict(r) for r in rows]
 
 
 # ---------------------------------------------------------------- 演示/核对辅助
 
 def reset_all(conn) -> None:
-    """清空单场全部业务数据并把 race 复位为未发令、挂旗状态（供演示/核对脚本）。"""
+    """清空全部业务数据并把 race 复位（供演示/核对脚本）。"""
     with transaction(conn):
         for table in (
-            "flag_attempts",
-            "lowering_receipts",
-            "observation_batches",
+            "handover_sheet_items",
+            "handover_sheets",
+            "applications",
+            "notices",
             "observations",
             "ocs_boats",
         ):
             conn.execute(f"DELETE FROM {table}")
         conn.execute(
-            "DELETE FROM sqlite_sequence WHERE name IN ('flag_attempts')"
+            "DELETE FROM sqlite_sequence WHERE name IN ('handover_sheet_items')"
         )
         conn.execute(
-            "UPDATE race SET start_time = NULL, start_note = NULL, "
-            "flag_state = 'flying', lowered_at = NULL, updated_at = ? WHERE id = 1",
+            "UPDATE race SET start_time = NULL, start_note = NULL, updated_at = ? WHERE id = 1",
             (to_iso(now_utc()),),
         )
 
 
 def seed_demo() -> bool:
-    """空库时播种演示赛：发令时刻=当前服务端时间，两艘示例抢线船，无观察。"""
+    """空库时播种演示数据：两艘抢线船及示例观察，便于在 /docs 直接签发通知。"""
     from .db import connect
 
     conn = connect()
     try:
-        race = get_race(conn)
         boats = list_ocs_including_removed(conn)
         obs_count = conn.execute("SELECT COUNT(*) AS c FROM observations").fetchone()["c"]
-        if race is not None and not race.get("start_time") and not boats and obs_count == 0:
-            now = to_iso(now_utc())
-            with transaction(conn):
+        notice_count = conn.execute("SELECT COUNT(*) AS c FROM notices").fetchone()["c"]
+        if boats or obs_count or notice_count:
+            return False
+        now_dt = now_utc()
+        now_iso = to_iso(now_dt)
+        with transaction(conn):
+            conn.execute(
+                "UPDATE race SET start_time = ?, updated_at = ? WHERE id = 1", (now_iso, now_iso)
+            )
+            for bid, note in (
+                ("GBR-1", "示例：发令时位于起航侧前方（抢线）"),
+                ("FRA-2", "示例：发令时位于起航侧前方（抢线）"),
+            ):
                 conn.execute(
-                    "UPDATE race SET start_time = ?, updated_at = ? WHERE id = 1", (now, now)
+                    "INSERT INTO ocs_boats (boat_id, note, added_at, removed_at) "
+                    "VALUES (?, ?, ?, NULL)",
+                    (bid, note, now_iso),
                 )
-                for bid, note in (
-                    ("GBR-1", "示例：发令时位于起航侧前方（抢线）"),
-                    ("FRA-2", "示例：发令时位于起航侧前方（抢线）"),
-                ):
-                    conn.execute(
-                        "INSERT INTO ocs_boats (boat_id, note, added_at, removed_at) "
-                        "VALUES (?, ?, ?, NULL)",
-                        (bid, note, now),
-                    )
-            return True
-        return False
+            demo_obs = [
+                # GBR-1：先退回（+10s）后再次过线（+20s）-> 构成重新起航
+                ("GBR-1", "return", now_dt + timedelta(seconds=10), "field", "示例：船身完全退回起航侧"),
+                ("GBR-1", "outward", now_dt + timedelta(seconds=20), "field", "示例：退回后再次向赛道过线"),
+                # FRA-2：只有再次过线（+15s），无退回 -> 不构成重新起航
+                ("FRA-2", "outward", now_dt + timedelta(seconds=15), "field", "示例：未见退回即过线"),
+            ]
+            for bid, kind, when, source, note in demo_obs:
+                conn.execute(
+                    "INSERT INTO observations "
+                    "(id, boat_id, kind, observed_at, source, note, created_at, updated_at, deleted_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL)",
+                    (new_id("obs"), bid, kind, to_iso(when), source, note, now_iso, now_iso),
+                )
+        return True
     finally:
         conn.close()

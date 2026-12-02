@@ -1,9 +1,9 @@
-"""FastAPI 单场 API：帆船赛个别召回旗（OCS）管理与降旗确认。
+"""FastAPI 单场 API：抢线船起航裁定通知、异议申请与交班清单。
 
 启动：
     uvicorn app.main:app --host 0.0.0.0 --port 8000
 文档：
-    /docs   Swagger UI
+    /docs          Swagger UI（根路径 / 会跳转到此）
     /openapi.json
 """
 from __future__ import annotations
@@ -20,9 +20,11 @@ from . import services
 from .db import connect, init_db
 from .errors import ApiError
 from .schemas import (
-    BatchIn,
+    ApplicationCloseIn,
+    ApplicationIn,
     BoatIn,
-    LowerIn,
+    HandoverSheetIn,
+    NoticeIssueIn,
     ObservationIn,
     ObservationPatch,
     RecallListIn,
@@ -31,12 +33,14 @@ from .schemas import (
 from .timeutil import now_utc, to_iso
 
 TAGS = [
-    {"name": "meta", "description": "健康检查与服务端时间"},
+    {"name": "meta", "description": "健康检查与服务端时间（含异议受理窗口）"},
     {"name": "race", "description": "单场发令时刻与演示复位"},
-    {"name": "recall-list", "description": "个别召回抢线名单（旗手视角）"},
-    {"name": "observations", "description": "退回 / 再次过线观察，含录像批次"},
-    {"name": "scoring", "description": "成绩员视角：各船重新起航时刻"},
-    {"name": "flag", "description": "降旗条件评估、确认与原凭条重报"},
+    {"name": "recall-list", "description": "抢线（OCS）名单登记与更正"},
+    {"name": "observations", "description": "退回 / 再次过线观察的登记与更正"},
+    {"name": "scoring", "description": "成绩员视图：各船实时重新起航判定"},
+    {"name": "notices", "description": "起航裁定通知签发与查询（通知不可变）"},
+    {"name": "applications", "description": "船队异议申请、裁判查原通知与办结"},
+    {"name": "handover", "description": "交班清单：开单快照待办、分批续查"},
 ]
 
 
@@ -49,13 +53,13 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(
-    title="帆船赛个别召回 API（单场）",
+    title="抢线船起航裁定与异议受理 API（单场）",
     version="1.0.0",
     description=(
-        "登记发令时刻与抢线（OCS）名单；分别记录船身完全退回起航侧、"
-        "再次向赛道过线的时刻（支持倒序补记与录像批次整批改删）；"
-        "发令满 4 分钟或抢线船全部退回方可确认降旗，重报返回原凭条。\n\n"
-        "所有时间均为 UTC ISO-8601；服务端时间以响应中的 `server_time` 为准。"
+        "成绩员给在列抢线船签发起航裁定通知（重启判定与所据观察同事务冻结、"
+        "通知不可变）；船队凭通知号在受理窗口内提交异议（每号一单）；"
+        "裁判凭申请号查原通知并办结；交班可开清单快照待办、分批返回、重启续查。\n\n"
+        "所有时间均为 UTC ISO-8601；受理期限一律以服务端入账时钟为准。"
     ),
     openapi_tags=TAGS,
     lifespan=lifespan,
@@ -105,17 +109,24 @@ def root():
 
 @app.get("/health", tags=["meta"], summary="健康检查")
 def health():
-    return {"status": "ok", "service": "solo-recall-api", "server_time": to_iso(now_utc())}
+    return {
+        "status": "ok",
+        "service": "solo-start-ruling-api",
+        "server_time": to_iso(now_utc()),
+    }
 
 
-@app.get("/api/time", tags=["meta"], summary="获取服务端当前时间")
+@app.get("/api/time", tags=["meta"], summary="服务端当前时间与异议受理窗口秒数")
 def server_time():
-    return {"server_time": to_iso(now_utc())}
+    return {
+        "server_time": to_iso(now_utc()),
+        "application_window_seconds": services.APPLICATION_WINDOW_SECONDS,
+    }
 
 
 # ---------------------------------------------------------------- race
 
-@app.get("/api/race", tags=["race"], summary="查看单场比赛状态")
+@app.get("/api/race", tags=["race"], summary="查看单场比赛上下文")
 def get_race(conn=Depends(get_db)):
     race = services.require_race(conn)
     return {"race": race, "server_time": to_iso(now_utc())}
@@ -145,9 +156,7 @@ def admin_reset(conn=Depends(get_db)):
     tags=["recall-list"],
     summary="查看抢线名单（含已更正移除的船需 ?include_removed=true）",
 )
-def get_recall_list(
-    include_removed: bool = Query(False), conn=Depends(get_db)
-):
+def get_recall_list(include_removed: bool = Query(False), conn=Depends(get_db)):
     boats = (
         services.list_ocs_including_removed(conn)
         if include_removed
@@ -171,7 +180,7 @@ def add_recall_boat(body: BoatIn, conn=Depends(get_db)):
 @app.delete(
     "/api/recall/boats/{boat_id}",
     tags=["recall-list"],
-    summary="从抢线名单更正移除一艘船（观察记录保留，判定随之更新）",
+    summary="从抢线名单更正移除一艘船（观察保留；已发通知不受影响）",
 )
 def delete_recall_boat(boat_id: str, conn=Depends(get_db)):
     removed = services.remove_ocs_boat(conn, boat_id)
@@ -219,7 +228,7 @@ def list_observations(
     "/api/observations",
     tags=["observations"],
     status_code=201,
-    summary="登记单条观察（现场报退回/过线；observed_at 可早于既有记录=倒序补记）",
+    summary="登记单条观察（observed_at 可早于既有记录=倒序补记；船须在列）",
 )
 def create_observation(body: ObservationIn, conn=Depends(get_db)):
     obs = services.create_observation(
@@ -241,7 +250,7 @@ def get_observation(obs_id: str, conn=Depends(get_db)):
 @app.patch(
     "/api/observations/{obs_id}",
     tags=["observations"],
-    summary="更正单条观察（时间/类型/船号/来源/备注）",
+    summary="更正单条观察（时间/类型/船号/来源/备注；已发通知快照不受影响）",
 )
 def patch_observation(obs_id: str, body: ObservationPatch, conn=Depends(get_db)):
     return {"observation": services.update_observation(conn, obs_id, body)}
@@ -250,130 +259,137 @@ def patch_observation(obs_id: str, body: ObservationPatch, conn=Depends(get_db))
 @app.delete(
     "/api/observations/{obs_id}",
     tags=["observations"],
-    summary="删除单条观察（软删除；降旗凭条中的快照不受影响）",
+    summary="删除单条观察（软删除；已发通知中的快照不受影响）",
 )
 def delete_observation(obs_id: str, conn=Depends(get_db)):
     services.delete_observation(conn, obs_id)
     return {"deleted": True, "id": obs_id}
 
 
-@app.post(
-    "/api/observations/batch",
-    tags=["observations"],
-    summary="录像成批补记/改删：整批一个事务，任一失败全部不生效",
-)
-def batch_observations(body: BatchIn, conn=Depends(get_db)):
-    return services.apply_batch(conn, body)
-
-
-@app.get(
-    "/api/observation-batches",
-    tags=["observations"],
-    summary="列出录像批次凭证（最近在前）",
-)
-def list_batches(limit: int = Query(50, ge=1, le=200), conn=Depends(get_db)):
-    return {"batches": services.list_batches(conn, limit)}
-
-
-@app.get(
-    "/api/observation-batches/{batch_id}",
-    tags=["observations"],
-    summary="核对某个录像批次的原始操作与生效结果",
-)
-def get_batch(batch_id: str, conn=Depends(get_db)):
-    return {"batch": services.get_batch(conn, batch_id)}
-
-
-# ---------------------------------------------------------------- views
-
-@app.get(
-    "/api/recall/return-status",
-    tags=["recall-list"],
-    summary="旗手视图：还有哪些抢线船没退回",
-)
-def return_status(conn=Depends(get_db)):
-    return services.evaluate_recall(conn)
-
+# ---------------------------------------------------------------- scoring
 
 @app.get(
     "/api/scoring/restart-times",
     tags=["scoring"],
-    summary="成绩员视图：各抢线船的重新起航时刻（退回后首次向赛道过线）",
+    summary="成绩员视图：各在列抢线船的实时重新起航判定（退回后首次向赛道过线）",
 )
 def restart_times(conn=Depends(get_db)):
-    evaluation = services.evaluate_recall(conn)
-    boats = [
-        {
-            "boat_id": b["boat_id"],
-            "returned": b["returned"],
-            "first_return_at": b["first_return_at"],
-            "restarted": b["restart"] is not None,
-            "restart": b["restart"],
-        }
-        for b in evaluation["boats"]
-    ]
-    return {
-        "server_time": evaluation["server_time"],
-        "start_time": evaluation["start_time"],
-        "boats": boats,
-    }
+    return services.evaluate_recall(conn)
 
 
-# ---------------------------------------------------------------- flag
+# ---------------------------------------------------------------- notices
 
 @app.post(
-    "/api/flag/lower",
-    tags=["flag"],
-    summary="确认降旗：条件不足返回 409 并维持挂旗；重报返回原凭条（200, replayed=true）",
+    "/api/notices",
+    tags=["notices"],
+    status_code=201,
+    summary="签发起航裁定通知（单船或在列全船；判定与所据观察同事务冻结，通知不可变）",
 )
-def lower_flag(body: LowerIn | None = None, conn=Depends(get_db)):
-    # 允许完全空的请求体（无参重报确认）；所有字段均可选
-    payload = body or LowerIn()
-    receipt, replayed = services.confirm_lowering(conn, payload)
-    return JSONResponse(
-        status_code=200 if replayed else 201,
-        content=jsonable_encoder({"replayed": replayed, "receipt": receipt}),
-    )
+def issue_notice(body: NoticeIssueIn, conn=Depends(get_db)):
+    notices = services.issue_notices(conn, body.boat_id, body.note)
+    return {
+        "notices": notices,
+        "count": len(notices),
+        "server_time": to_iso(now_utc()),
+    }
 
 
 @app.get(
-    "/api/flag/status",
-    tags=["flag"],
-    summary="挂旗/降旗状态 + 当前条件评估（含实时是否仍满足）",
+    "/api/notices",
+    tags=["notices"],
+    summary="列出起航裁定通知（可按船号过滤；最早签发在前，旧通知保留）",
 )
-def flag_status(conn=Depends(get_db)):
-    race = services.require_race(conn)
-    evaluation = services.evaluate_recall(conn, race)
-    receipt = services.get_original_receipt(conn)
-    return {
-        "flag_state": race["flag_state"],
-        "lowered_at": race["lowered_at"],
-        "server_time": to_iso(now_utc()),
-        "conditions": evaluation,
-        "receipt": {
-            "id": receipt["id"],
-            "confirmed_at": receipt["confirmed_at"],
-            "reason": receipt["reason"],
-            "reason_detail": receipt["reason_detail"],
-        }
-        if receipt is not None
-        else None,
-    }
+def list_notices(boat_id: str | None = Query(None), conn=Depends(get_db)):
+    notices = services.list_notices(conn, boat_id=boat_id)
+    return {"notices": notices, "count": len(notices)}
 
 
-@app.get("/api/flag/receipt", tags=["flag"], summary="获取原始降旗凭条（当时理由与所据观察快照）")
-def original_receipt(conn=Depends(get_db)):
-    receipt = services.get_original_receipt(conn)
-    if receipt is None:
-        raise ApiError(404, "RECEIPT_NOT_FOUND", "尚未确认降旗，没有凭条")
-    return {"receipt": receipt}
+@app.get(
+    "/api/notices/{notice_id}",
+    tags=["notices"],
+    summary="按通知号查原通知（含签发时冻结的判定与观察快照）",
+)
+def get_notice(notice_id: str, conn=Depends(get_db)):
+    return {"notice": services.get_notice(conn, notice_id)}
 
 
-@app.get("/api/flag/receipts", tags=["flag"], summary="列出全部降旗凭条（单场正常只有一条原凭条）")
-def list_receipts(conn=Depends(get_db)):
-    return {"receipts": services.list_receipts(conn)}
+# ---------------------------------------------------------------- applications
+
+@app.post(
+    "/api/applications",
+    tags=["applications"],
+    status_code=201,
+    summary="船队凭通知号提交异议（窗口内受理、每号一单）",
+)
+def submit_application(body: ApplicationIn, conn=Depends(get_db)):
+    app_data = services.submit_application(conn, body)
+    return {"application": app_data, "server_time": to_iso(now_utc())}
 
 
-@app.get("/api/flag/attempts", tags=["flag"], summary="降旗请求裁定痕迹（受理/退回/重放）")
-def flag_attempts(limit: int = Query(100, ge=1, le=500), conn=Depends(get_db)):
-    return {"attempts": services.list_attempts(conn, limit)}
+@app.get(
+    "/api/applications",
+    tags=["applications"],
+    summary="列出异议申请（受理顺序；可按 status=open/closed 过滤待办）",
+)
+def list_applications(
+    status: str | None = Query(None, pattern="^(open|closed)$"),
+    conn=Depends(get_db),
+):
+    apps = services.list_applications(conn, status=status)
+    return {"applications": apps, "count": len(apps)}
+
+
+@app.get(
+    "/api/applications/{app_id}",
+    tags=["applications"],
+    summary="裁判凭申请号查申请及原通知（内嵌不可变通知快照）",
+)
+def get_application(app_id: str, conn=Depends(get_db)):
+    return {"application": services.get_application(conn, app_id)}
+
+
+@app.post(
+    "/api/applications/{app_id}/close",
+    tags=["applications"],
+    summary="裁判办结申请（空 body 亦可；重复办结 409）",
+)
+def close_application(app_id: str, body: ApplicationCloseIn | None = None, conn=Depends(get_db)):
+    app_data = services.close_application(conn, app_id, body)
+    return {"application": app_data, "server_time": to_iso(now_utc())}
+
+
+# ---------------------------------------------------------------- handover
+
+@app.post(
+    "/api/handover/sheets",
+    tags=["handover"],
+    status_code=201,
+    summary="交班开清单：快照开单时全部待办（按受理顺序编号），返回首批",
+)
+def create_sheet(body: HandoverSheetIn | None = None, conn=Depends(get_db)):
+    note = body.note if body else None
+    return services.create_handover_sheet(conn, note)
+
+
+@app.get(
+    "/api/handover/sheets",
+    tags=["handover"],
+    summary="列出交班清单（最近开单在前）",
+)
+def list_sheets(limit: int = Query(50, ge=1, le=200), conn=Depends(get_db)):
+    sheets = services.list_handover_sheets(conn, limit)
+    return {"sheets": sheets, "count": len(sheets)}
+
+
+@app.get(
+    "/api/handover/sheets/{sheet_id}",
+    tags=["handover"],
+    summary="按清单号分批续查（?after_seq=上一批最后序号 &limit=，重启后仍可续查）",
+)
+def get_sheet(
+    sheet_id: str,
+    after_seq: int = Query(0, ge=0, description="返回序号大于该值的清单行"),
+    limit: int = Query(20, ge=1, le=200),
+    conn=Depends(get_db),
+):
+    return services.get_handover_sheet(conn, sheet_id, limit=limit, after_seq=after_seq)

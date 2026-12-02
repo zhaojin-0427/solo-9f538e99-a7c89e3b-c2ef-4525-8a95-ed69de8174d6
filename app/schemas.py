@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Annotated, Literal, Union
+from typing import Literal, Union
 
 from pydantic import BaseModel, Field
 
 ObservationKind = Literal["return", "outward"]
 ObservationSource = Literal["field", "video", "manual"]
+ApplicationStatus = Literal["open", "closed"]
+ResolutionCode = Literal["upheld", "rejected", "other"]
 
 
 class StartIn(BaseModel):
@@ -51,50 +53,30 @@ class ObservationPatch(BaseModel):
     note: str | None = Field(default=None, max_length=500)
 
 
-# ---- 录像批次：判别联合，按 op 字段区分 create/update/delete ----
+class NoticeIssueIn(BaseModel):
+    """签发起航裁定通知；boat_id 省略时面向当前在列的全部抢线船。"""
 
-
-class BatchCreateOp(BaseModel):
-    op: Literal["create"] = "create"
-    boat_id: str = Field(min_length=1, max_length=64)
-    kind: ObservationKind
-    observed_at: datetime | None = None
-    source: ObservationSource | None = None
-    note: str | None = Field(default=None, max_length=500)
-
-
-class BatchUpdateOp(BaseModel):
-    op: Literal["update"]
-    id: str = Field(min_length=1, max_length=64)
     boat_id: str | None = Field(default=None, min_length=1, max_length=64)
-    kind: ObservationKind | None = None
-    observed_at: datetime | None = None
-    source: ObservationSource | None = None
     note: str | None = Field(default=None, max_length=500)
 
 
-class BatchDeleteOp(BaseModel):
-    op: Literal["delete"]
-    id: str = Field(min_length=1, max_length=64)
+class ApplicationIn(BaseModel):
+    """船队凭通知号提交异议说明。"""
+
+    notice_id: str = Field(min_length=1, max_length=64)
+    statement: str = Field(min_length=1, max_length=4000, description="异议说明")
+    submitted_by: str | None = Field(default=None, max_length=128)
 
 
-BatchOp = Annotated[
-    Union[BatchCreateOp, BatchUpdateOp, BatchDeleteOp],
-    Field(discriminator="op"),
-]
+class ApplicationCloseIn(BaseModel):
+    """裁判办结申请；body 可整体省略（空体按默认办结处理）。"""
 
-
-class BatchIn(BaseModel):
-    operations: list[BatchOp] = Field(min_length=1, max_length=500)
-    source: ObservationSource = Field(
-        default="video", description="批次内新建记录的默认来源"
+    resolution: ResolutionCode | None = Field(
+        default=None, description="upheld=异议成立 / rejected=驳回 / other=其他"
     )
-    note: str | None = Field(default=None, max_length=500)
+    resolution_note: str | None = Field(default=None, max_length=1000)
+    handled_by: str | None = Field(default=None, max_length=128)
 
 
-class LowerIn(BaseModel):
-    idempotency_key: str | None = Field(
-        default=None, max_length=128, description="客户端幂等键；重报同键返回原凭条"
-    )
-    confirmed_by: str | None = Field(default=None, max_length=64)
+class HandoverSheetIn(BaseModel):
     note: str | None = Field(default=None, max_length=500)

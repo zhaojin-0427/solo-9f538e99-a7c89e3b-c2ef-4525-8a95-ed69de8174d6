@@ -1,16 +1,21 @@
 #!/usr/bin/env python3
-"""单场召回 API 端到端核对脚本（仅用 Python 标准库）。
+"""起航裁定通知 / 异议 / 交班清单 API 的端到端核对脚本（仅用 Python 标准库）。
 
-覆盖任务要求的关键路径：
-  A. 倒序补记：先登“再次过线”，后补更早的“退回”，重新起航时刻随之确定；
-     录像批次成批倒序补记；批次内任一操作失败则整批不生效。
-  B. 降旗条件未到 -> 409 且维持挂旗；全部退回后首次确认 -> 原凭条；
-     裁判批次改删使旧依据失效后，重报确认仍返回原凭条（理由/所据观察冻结），
-     而实时起航判定随更正更新。
-  C. 并发：批次写入与现场报退回/确认降旗同时进行，无 5xx、无丢失写、仅一条凭条。
+覆盖任务关键路径：
+  A. 名单与观察：倒序补记后实时重新起航判定随之变化；观察须挂在列船。
+  B. 通知签发：判定与所据观察同事务冻结；更正名单/观察、另发通知后，
+     旧通知内容与申请期限照旧（不可变）。
+  C. 异议受理：凭通知号提交、按服务端时钟的 20 分钟窗口（严格小于）、
+     每号只收一单；更正后仍可凭旧通知在期限内申请。
+  D. 裁判办结：凭申请号查原通知、办结、重复办结 409。
+  E. 交班清单：开单快照待办按受理顺序编号、分批返回；中途办结仍留原清单、
+     最新待办另开新清单；清单与申请持久化。
+  F. 并发：多线程同时签发/申请/办结/开清单，无 5xx、每通知至多一单。
+  G. 元信息：/health、/api/time、/docs、/openapi.json。
 
 用法：
-  python3 scripts/verify_flow.py                 # 默认 http://127.0.0.1:8000
+  python3 scripts/verify_flow.py                # 默认 http://127.0.0.1:8000 全量
+  MODE=expiry python3 scripts/verify_flow.py    # 窗口超时路径（需短窗口服务端）
   BASE_URL=http://host:8000 python3 scripts/verify_flow.py
 """
 from __future__ import annotations
@@ -25,15 +30,23 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib import error, request
 
-BASE = (os.environ.get("BASE_URL") or (sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:8000")).rstrip("/")
+BASE = (
+    os.environ.get("BASE_URL")
+    or (sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:8000")
+).rstrip("/")
+MODE = os.environ.get("MODE", "full")  # full | expiry
 UTC = timezone.utc
 REPORT_PATH = Path(__file__).resolve().parent / "verify-report.json"
 
 results: list[dict] = []
+_failures = 0
 
 
 def check(name: str, cond: bool, detail: str = "") -> bool:
+    global _failures
     results.append({"name": name, "ok": bool(cond), "detail": detail})
+    if not cond:
+        _failures += 1
     print(f"[{'PASS' if cond else 'FAIL'}] {name}" + (f"  ::  {detail}" if detail else ""))
     return bool(cond)
 
@@ -70,13 +83,8 @@ def iso(dt: datetime) -> str:
     return dt.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S+00:00")
 
 
-def near(actual: str | None, expected: datetime, tol: float = 1.5) -> bool:
-    got = parse_ts(actual)
-    return got is not None and abs((got - expected).total_seconds()) <= tol
-
-
 def wait_health(attempts: int = 60) -> bool:
-    for i in range(attempts):
+    for _ in range(attempts):
         status, _ = call("GET", "/health", timeout=5)
         if status == 200:
             return True
@@ -84,487 +92,405 @@ def wait_health(attempts: int = 60) -> bool:
     return False
 
 
-def server_now() -> datetime:
-    status, payload = call("GET", "/api/time")
-    assert status == 200, f"/api/time failed: {status} {payload}"
-    return parse_ts(payload["server_time"])  # type: ignore[return-value]
+def call_raw(method: str, path: str, timeout: int = 30) -> tuple[int, str]:
+    """取回原始文本响应用于 HTML 页面核对。"""
+    req = request.Request(BASE + path, method=method, headers={"Accept": "*/*"})
+    try:
+        with request.urlopen(req, timeout=timeout) as resp:
+            return resp.status, resp.read().decode("utf-8", "replace")
+    except error.HTTPError as exc:
+        return exc.code, exc.read().decode("utf-8", "replace")
+    except Exception as exc:
+        return 0, f"{type(exc).__name__}: {exc}"
 
 
-def reset() -> None:
-    status, payload = call("POST", "/api/admin/reset")
-    assert status == 200, f"reset failed: {status} {payload}"
+def err_code(payload: dict) -> str | None:
+    return (payload.get("error") or {}).get("code")
 
 
-# ---------------------------------------------------------------- 场景 A
+# ======================================================================
+# 场景 H：窗口超时拒绝（短窗口服务端专用，独立于全量场景）
+# ======================================================================
 
-def scenario_reverse_backfill() -> None:
-    print("\n=== 场景 A：倒序补记与批次整批生效 ===")
-    reset()
-    t0 = server_now() - timedelta(seconds=600)
+def run_expiry() -> None:
+    print("\n=== 场景 H：受理窗口超时拒绝（短窗口服务端） ===")
+    call("POST", "/api/admin/reset")
+    st, body = call("GET", "/api/time")
+    window = body["application_window_seconds"]
+    check("H0 服务端窗口已缩短为测试值", window <= 5, f"window={window}s")
 
-    s, p = call("POST", "/api/race/start", {"start_time": iso(t0), "note": "A 场景发令"})
-    check("A0 登记发令时刻", s == 200 and near(p["race"]["start_time"], t0), f"status={s}")
+    call("POST", "/api/recall/boats", {"boat_id": "H-1"})
+    t0 = datetime.now(UTC)
+    call("POST", "/api/observations",
+         {"boat_id": "H-1", "kind": "return", "observed_at": iso(t0 + timedelta(seconds=10))})
+    call("POST", "/api/observations",
+         {"boat_id": "H-1", "kind": "outward", "observed_at": iso(t0 + timedelta(seconds=20))})
+    st, body = call("POST", "/api/notices", {"boat_id": "H-1"})
+    notice = body["notices"][0]
+    nid = notice["id"]
+    check("H1 签发通知成功", st == 201 and nid.startswith("ntc_"))
 
-    s, p = call("POST", "/api/recall/boats", {"boat_id": "REV-1", "note": "倒序补记船"})
-    check("A1 登记抢线船 REV-1", s == 201, f"status={s} payload={p}")
+    print(f"    等待窗口超时（{window + 1}s）...")
+    time.sleep(window + 1.0)
 
-    # 先登记“再次向赛道过线”（此时还没有退回记录）
-    c1_at = t0 + timedelta(seconds=120)
-    s, p = call("POST", "/api/observations", {
-        "boat_id": "REV-1", "kind": "outward", "observed_at": iso(c1_at),
-        "source": "field", "note": "先报过线",
-    })
-    c1 = p.get("observation", {}).get("id")
-    check("A2 先登记 outward@+120s", s == 201 and bool(c1), f"status={s}")
-
-    s, p = call("GET", "/api/scoring/restart-times")
-    boat = next((b for b in p["boats"] if b["boat_id"] == "REV-1"), None)
-    check("A3 尚无退回时重新起航为空", s == 200 and boat is not None and boat["restart"] is None,
-          f"boat={boat}")
-
-    # 倒序补记更早的退回时刻 +60s
-    r1_at = t0 + timedelta(seconds=60)
-    s, p = call("POST", "/api/observations", {
-        "boat_id": "REV-1", "kind": "return", "observed_at": iso(r1_at),
-        "source": "field", "note": "后补退回（更早时刻）",
-    })
-    r1 = p.get("observation", {}).get("id")
-    check("A4 倒序补记 return@+60s", s == 201 and bool(r1), f"status={s}")
-
-    s, p = call("GET", "/api/scoring/restart-times")
-    boat = next(b for b in p["boats"] if b["boat_id"] == "REV-1")
-    restart = boat["restart"]
-    check("A5 重新起航=退回后首次过线 @+120s",
-          restart is not None and near(restart["restart_at"], c1_at)
-          and near(restart["return_at"], r1_at)
-          and restart["crossing_observation_id"] == c1,
-          f"restart={restart}")
-
-    # 录像批次成批补记（独立船 REV-2）：操作顺序刻意“先过线、后退回”，
-    # 事件时刻 return@+50 早于 outward@+100，验证批次内乱序与整批生效。
-    s, p = call("POST", "/api/recall/boats", {"boat_id": "REV-2", "note": "批次补记船"})
-    check("A6a 登记批次船 REV-2", s == 201, f"status={s}")
-    r2_at, c2_at = t0 + timedelta(seconds=50), t0 + timedelta(seconds=100)
-    s, p = call("POST", "/api/observations/batch", {
-        "source": "video", "note": "录像核对批次 A",
-        "operations": [
-            {"op": "create", "boat_id": "REV-2", "kind": "outward", "observed_at": iso(c2_at)},
-            {"op": "create", "boat_id": "REV-2", "kind": "return", "observed_at": iso(r2_at)},
-        ],
-    })
-    batch_id = p.get("batch_id")
-    check("A6 录像批次成批补记 2 条", s == 200 and p.get("ops_count") == 2
-          and len(p["applied"]["created"]) == 2 and bool(batch_id), f"status={s}")
-
-    s, p = call("GET", f"/api/observation-batches/{batch_id}")
-    check("A7 批次凭证可查且保留原始操作",
-          s == 200 and p["batch"]["ops_count"] == 2
-          and len(p["batch"]["operations"]) == 2
-          and {o["op"] for o in p["batch"]["operations"]} == {"create"},
-          f"status={s} ops={p.get('batch', {}).get('operations')}")
-
-    s, p = call("GET", "/api/scoring/restart-times")
-    boat = next(b for b in p["boats"] if b["boat_id"] == "REV-2")
-    restart = boat["restart"]
-    check("A8 批次乱序补记后 REV-2 重新起航=退回(@+50)后首次过线(@+100)",
-          restart is not None and near(restart["restart_at"], c2_at)
-          and near(restart["return_at"], r2_at),
-          f"restart={restart}")
-
-    # 整批失败：一条合法 create + 一条目标不存在的 delete -> 全部不生效
-    s_before, p_before = call("GET", "/api/observations?boat_id=REV-1")
-    count_before = p_before["count"]
-    s, p = call("POST", "/api/observations/batch", {
-        "source": "video",
-        "operations": [
-            {"op": "create", "boat_id": "REV-1", "kind": "return",
-             "observed_at": iso(t0 + timedelta(seconds=15))},
-            {"op": "delete", "id": "obs_does_not_exist_0000"},
-        ],
-    })
-    check("A9 批次含无效删除时返回 404 且错误码明确",
-          s == 404 and p.get("error", {}).get("code") == "BATCH_TARGET_NOT_FOUND",
-          f"status={s} code={p.get('error', {}).get('code')}")
-
-    s_after, p_after = call("GET", "/api/observations?boat_id=REV-1")
-    check("A10 失败批次整体回滚（合法 create 也未入账）",
-          s_after == 200 and p_after["count"] == count_before,
-          f"before={count_before} after={p_after.get('count')}")
+    st, body = call("POST", "/api/applications",
+                    {"notice_id": nid, "statement": "窗口外申请", "submitted_by": "H-team"})
+    check("H2 满窗口后申请被 409 拒绝", st == 409 and err_code(body) == "APPLICATION_WINDOW_CLOSED",
+          f"status={st} code={err_code(body)}")
+    detail = (body.get("error") or {}).get("details") or {}
+    check("H3 拒绝详情含 elapsed/window/deadline",
+          detail.get("window_seconds") == window and detail.get("elapsed_seconds", 0) >= window)
+    st, body = call("GET", "/api/applications?status=open")
+    check("H4 被拒申请未入库（无 open 申请）", st == 200 and body["count"] == 0)
 
 
-# ---------------------------------------------------------------- 场景 B
+# ======================================================================
+# 全量场景 A-G
+# ======================================================================
 
-def scenario_receipt_invalidated_basis() -> None:
-    print("\n=== 场景 B：条件未到拒绝 -> 确认 -> 旧依据失效后重报原凭条 ===")
-    reset()
-    now0 = server_now()
-    t0 = now0 - timedelta(seconds=40)  # 整个场景期间发令不满 4 分钟
+def run_full() -> None:
+    # ------------------------------------------------------------ 复位
+    st, _ = call("POST", "/api/admin/reset")
+    check("Z0 复位成功", st == 200)
 
-    s, p = call("POST", "/api/race/start", {"start_time": iso(t0), "note": "B 场景发令"})
-    check("B0 登记发令（40 秒前，4 分钟条件未到）", s == 200, f"status={s}")
+    # ------------------------------------------------ A. 名单与观察
+    print("\n=== 场景 A：名单/观察登记与实时重新起航判定 ===")
+    for bid in ("A-1", "A-2", "A-3"):
+        st, body = call("POST", "/api/recall/boats", {"boat_id": bid})
+        check(f"A1 登记抢线船 {bid}", st == 201 and body["boat"]["boat_id"] == bid)
+    st, body = call("POST", "/api/recall/boats", {"boat_id": "A-1"})
+    check("A1b 重复登记幂等（不新增、仍返回同一船）",
+          st in (200, 201) and body["boat"]["boat_id"] == "A-1"
+          and body["boat"]["removed_at"] is None)
+    st, body = call("GET", "/api/recall/list")
+    check("A1b2 名单仍只有 3 艘（幂等未产生重复行）", body["count"] == 3)
+    st, body = call("POST", "/api/observations",
+                    {"boat_id": "GHOST", "kind": "return", "observed_at": iso(datetime.now(UTC))})
+    check("A1c 给不在列的船登记观察 -> 404", st == 404 and err_code(body) == "BOAT_NOT_IN_LIST")
 
-    for bid in ("B-1", "B-2"):
-        s, p = call("POST", "/api/recall/boats", {"boat_id": bid})
-        check(f"B1 登记抢线船 {bid}", s == 201, f"status={s}")
+    t0 = datetime.now(UTC) - timedelta(seconds=30)
+    # A-1：倒序补记——先登 outward(+20s)，此时无 return，restart 应为 null
+    st, _ = call("POST", "/api/observations",
+                 {"boat_id": "A-1", "kind": "outward", "observed_at": iso(t0 + timedelta(seconds=20))})
+    check("A2 先登记再次过线", st == 201)
+    st, body = call("GET", "/api/scoring/restart-times")
+    a1 = next(b for b in body["boats"] if b["boat_id"] == "A-1")
+    check("A3 无退回时实时判定 restart=null", a1["restart"] is None)
+    # 后补更早的 return(+10s) -> 重启时刻立即确定为 +20s，所据退回 +10s
+    st, body = call("POST", "/api/observations",
+                    {"boat_id": "A-1", "kind": "return", "observed_at": iso(t0 + timedelta(seconds=10))})
+    ret_id = body["observation"]["id"]
+    check("A4 倒序补记退回", st == 201)
+    st, body = call("GET", "/api/scoring/restart-times")
+    a1 = next(b for b in body["boats"] if b["boat_id"] == "A-1")
+    # 毫秒精度比较（客户端输入秒级时间，服务端统一毫秒序列化）
+    check("A5 倒序补记后重启判定立即确定",
+          a1["restart"] is not None
+          and abs((parse_ts(a1["restart"]["restart_at"]) - (t0 + timedelta(seconds=20))).total_seconds()) < 1
+          and abs((parse_ts(a1["restart"]["return_at"]) - (t0 + timedelta(seconds=10))).total_seconds()) < 1,
+          detail=str(a1["restart"]))
+    # A-2：只有 outward，不构成重启
+    call("POST", "/api/observations",
+         {"boat_id": "A-2", "kind": "outward", "observed_at": iso(t0 + timedelta(seconds=15))})
+    st, body = call("GET", "/api/scoring/restart-times")
+    a2 = next(b for b in body["boats"] if b["boat_id"] == "A-2")
+    check("A6 无退回的船 restart=null", a2["restart"] is None)
 
-    key = "verify-b-key-0001"
-    s, p = call("POST", "/api/flag/lower", {"idempotency_key": key, "confirmed_by": "verify-flow"})
-    err = p.get("error", {})
-    check("B2 条件未到确认降旗被退回 409",
-          s == 409 and err.get("code") == "CONDITIONS_NOT_MET",
-          f"status={s} code={err.get('code')}")
-    check("B2b 退回详情列出未退回船且时间条件未满足",
-          err.get("details", {}).get("not_returned") == ["B-1", "B-2"]
-          and err["details"].get("time_condition_met") is False,
-          f"details={err.get('details')}")
+    # ------------------------------------------------ B. 通知签发与不可变
+    print("\n=== 场景 B：通知签发、同事务冻结与更正后旧通知照旧 ===")
+    st, body = call("POST", "/api/notices", {"boat_id": "A-1"})
+    check("B1 给 A-1 签发通知 201", st == 201 and body["count"] == 1)
+    n1 = body["notices"][0]
+    check("B2 通知号格式 ntc_", n1["id"].startswith("ntc_"))
+    check("B3 通知判定 restarted=true 且含两个所据观察 id",
+          n1["restarted"] is True
+          and set(n1["basis_observation_ids"]) == {ret_id, n1["outward_observation_id"]}
+          and n1["return_observation_id"] == ret_id)
+    snap = n1["snapshot"]
+    check("B4 快照冻结了当时该船全部观察（2 条）",
+          len(snap["observations"]) == 2
+          and snap["decision"]["restart"]["restart_at"] == n1["restart_at"])
+    st, body = call("GET", "/api/time")
+    window_seconds = body["application_window_seconds"]
+    check("B5 窗口默认 1200 秒（20 分钟）", window_seconds == 1200, f"window={window_seconds}")
+    check("B6 申请期限 = 签发时刻 + 窗口",
+          parse_ts(n1["application_deadline"])
+          == parse_ts(n1["issued_at"]) + timedelta(seconds=window_seconds))
 
-    s, p = call("GET", "/api/flag/status")
-    check("B3 拒绝后维持挂旗且无凭条",
-          s == 200 and p["flag_state"] == "flying" and p["receipt"] is None,
-          f"flag={p.get('flag_state')} receipt={p.get('receipt')}")
-    s, _ = call("GET", "/api/flag/receipt")
-    check("B3b 原凭条端点 404", s == 404, f"status={s}")
+    # A-2 通知：不构成重启
+    st, body = call("POST", "/api/notices", {"boat_id": "A-2"})
+    n2 = body["notices"][0]
+    check("B6 A-2 通知 restarted=false、无判定观察",
+          n2["restarted"] is False and n2["restart_at"] is None and n2["basis_observation_ids"] == [])
 
-    # 现场陆续报退回与再次过线
-    def add(bid, kind, off, note=""):
-        return call("POST", "/api/observations", {
-            "boat_id": bid, "kind": kind,
-            "observed_at": iso(t0 + timedelta(seconds=off)),
-            "source": "field", "note": note,
-        })[1]["observation"]["id"]
+    # 全船签发：A-1/A-2/A-3 各再得一份新通知（旧通知保留）
+    st, body = call("POST", "/api/notices", {})
+    ids_bulk = {n["boat_id"]: n["id"] for n in body["notices"]}
+    check("B7 省略 boat_id 面向在列全船签发", st == 201 and body["count"] == 3 and len(ids_bulk) == 3)
+    st, body = call("GET", "/api/notices")
+    issued = [parse_ts(n["issued_at"]) for n in body["notices"]]
+    check("B8 旧通知均保留（共 5 份，按签发时间非降序）",
+          body["count"] == 5 and issued == sorted(issued))
 
-    r_b1 = add("B-1", "return", 10, "B1 退回")
-    c_b1 = add("B-1", "outward", 20, "B1 再次过线")
-    r_b2 = add("B-2", "return", 15, "B2 退回")
-    c_b2 = add("B-2", "outward", 25, "B2 再次过线")
+    # 更正观察：删除 A-1 的退回 -> 实时判定变为 null
+    st, _ = call("DELETE", f"/api/observations/{ret_id}")
+    check("B9 软删除退回观察", st == 200)
+    st, body = call("GET", "/api/scoring/restart-times")
+    a1 = next(b for b in body["boats"] if b["boat_id"] == "A-1")
+    check("B10 更正后实时判定变为 restart=null", a1["restart"] is None)
+    # 旧通知内容不变
+    st, body = call("GET", f"/api/notices/{n1['id']}")
+    n1_again = body["notice"]
+    check("B11 旧通知判定仍为 restarted=true（不可变）",
+          n1_again["restarted"] is True
+          and n1_again["restart_at"] == n1["restart_at"]
+          and n1_again["return_observation_id"] == ret_id)
+    check("B12 旧通知快照仍含被删观察（2 条）", len(n1_again["snapshot"]["observations"]) == 2)
+    check("B13 旧通知申请期限不变",
+          n1_again["application_deadline"] == n1["application_deadline"]
+          and n1_again["issued_at"] == n1["issued_at"])
 
-    s, p = call("GET", "/api/recall/return-status")
-    check("B4 两船均退回 -> all_returned",
-          s == 200 and p["all_returned_condition_met"] is True
-          and p["not_returned"] == [] and p["conditions_met"] is True,
-          f"not_returned={p.get('not_returned')} elapsed={p.get('elapsed_seconds')}")
+    # 名单更正：移除 A-3 后不能再给它发通知；再加回可发，旧通知仍在
+    st, _ = call("DELETE", "/api/recall/boats/A-3")
+    check("B14 更正移除 A-3", st == 200)
+    st, body = call("POST", "/api/notices", {"boat_id": "A-3"})
+    check("B15 给已移除船签发 -> 404", st == 404 and err_code(body) == "BOAT_NOT_IN_LIST")
+    old_a3 = ids_bulk["A-3"]
+    st, body = call("GET", f"/api/notices/{old_a3}")
+    check("B16 A-3 被移除后其旧通知仍可查", st == 200 and body["notice"]["id"] == old_a3)
+    st, _ = call("POST", "/api/recall/boats", {"boat_id": "A-3"})
+    check("B17 A-3 重新列入", st == 201)
 
-    s, p = call("GET", "/api/scoring/restart-times")
-    by_id = {b["boat_id"]: b for b in p["boats"]}
-    check("B5 成绩员看到 B-1/B-2 重新起航时刻",
-          near(by_id["B-1"]["restart"]["restart_at"], t0 + timedelta(seconds=20))
-          and near(by_id["B-2"]["restart"]["restart_at"], t0 + timedelta(seconds=25)),
-          f"restarts={ {k: v['restart'] for k, v in by_id.items()} }")
+    # 另发新通知：新通知反映更正后的现状（A-1 现 restart=null），旧通知不动
+    st, body = call("POST", "/api/notices", {"boat_id": "A-1"})
+    n1_new = body["notices"][0]
+    check("B18 另发的新通知反映更正后现状 restarted=false", n1_new["restarted"] is False)
+    check("B19 新旧通知是两个不同通知号", n1_new["id"] != n1["id"])
+    st, body = call("GET", f"/api/notices/{n1['id']}")
+    check("B20 另发后旧通知内容仍照旧",
+          body["notice"]["restarted"] is True and body["notice"]["restart_at"] == n1["restart_at"])
 
-    # 首次确认降旗（依据=全部退回；时间条件仍未到）
-    s, p = call("POST", "/api/flag/lower", {
-        "idempotency_key": key, "confirmed_by": "verify-flow", "note": "首次确认",
-    })
-    check("B6 首次确认降旗成功 201",
-          s == 201 and p.get("replayed") is False and bool(p["receipt"]["id"]),
-          f"status={s} payload={p if s != 201 else ''}")
-    receipt = p["receipt"]
-    rid = receipt["id"]
-    check("B7 凭条理由=all_returned 且记录服务端入账时间",
-          receipt["reason"] == "all_returned"
-          and near(receipt["confirmed_at"], server_now(), tol=10),
-          f"reason={receipt['reason']} confirmed_at={receipt['confirmed_at']}")
-    snap = receipt["snapshot"]
-    snap_obs_ids = {o["id"] for o in snap["observations"]}
-    snap_boat_ids = {b["boat_id"] for b in snap["ocs_list"]}
-    check("B8 凭条冻结入账时名单与全部所据观察",
-          snap_boat_ids == {"B-1", "B-2"}
-          and {r_b1, c_b1, r_b2, c_b2} <= snap_obs_ids
-          and snap["confirmed_server_time"] == receipt["confirmed_at"],
-          f"boats={snap_boat_ids} obs={snap_obs_ids}")
+    # ------------------------------------------------ C. 异议申请
+    print("\n=== 场景 C：异议受理（窗口、每号一单、凭旧通知申请） ===")
+    st, body = call("POST", "/api/applications",
+                    {"notice_id": "ntc_does_not_exist", "statement": "x"})
+    check("C1 不存在的通知号 -> 404", st == 404 and err_code(body) == "NOTICE_NOT_FOUND")
 
-    # 裁判核对录像批次：整批删除 B-2 的退回（旧依据失效）+ 修正 B-1 退回时刻/来源
-    s, p = call("POST", "/api/observations/batch", {
-        "source": "video", "note": "裁判核对后整批更正",
-        "operations": [
-            {"op": "delete", "id": r_b2},
-            {"op": "update", "id": r_b1, "observed_at": iso(t0 + timedelta(seconds=12)),
-             "source": "video", "note": "裁判核对：退回时刻由 +10s 修正为 +12s"},
-        ],
-    })
-    check("B9 裁判批次改删整批生效（1 删 1 改）",
-          s == 200 and len(p["applied"]["deleted"]) == 1
-          and len(p["applied"]["updated"]) == 1 and p["batch_id"],
-          f"status={s}")
-    batch_corr = p["batch_id"]
+    # 凭「更正前的旧通知」n1 申请——题目指定试项：更正后仍可凭旧通知申请
+    st, body = call("POST", "/api/applications",
+                    {"notice_id": n1["id"], "statement": "我队认为退回时刻判定有误", "submitted_by": "A-1-team"})
+    check("C2 凭旧通知在窗口内申请成功 201", st == 201 and body["application"]["id"].startswith("apn_"))
+    app1 = body["application"]
+    check("C3 申请状态 open 且锚定旧通知号", app1["status"] == "open" and app1["notice_id"] == n1["id"])
+    check("C4 申请响应内嵌原通知（不可变内容）",
+          app1["notice"]["id"] == n1["id"] and app1["notice"]["restarted"] is True)
+    check("C5 入账时刻不早于通知签发、且未满窗口",
+          parse_ts(app1["submitted_at"]) >= parse_ts(n1["issued_at"])
+          and (parse_ts(app1["submitted_at"]) - parse_ts(n1["issued_at"])).total_seconds() < window_seconds)
 
-    s, p = call("GET", "/api/recall/return-status")
-    check("B10 更正后实时评估：B-2 未退回（旧依据失效）",
-          p["all_returned_condition_met"] is False and p["not_returned"] == ["B-2"]
-          and p["time_condition_met"] is False,
-          f"not_returned={p.get('not_returned')} time_met={p.get('time_condition_met')} elapsed={p.get('elapsed_seconds')}")
+    # 每号只收一单
+    st, body = call("POST", "/api/applications",
+                    {"notice_id": n1["id"], "statement": "重复申请"})
+    check("C6 同通知号第二单 -> 409 且不产生新申请",
+          st == 409 and err_code(body) == "APPLICATION_ALREADY_EXISTS")
+    st, body = call("GET", "/api/applications")
+    check("C7 申请列表仍只有一单", body["count"] == 1 and body["applications"][0]["id"] == app1["id"])
 
-    s, p = call("GET", "/api/scoring/restart-times")
-    by_id = {b["boat_id"]: b for b in p["boats"]}
-    check("B11 更正仍更新起航判定：B-2 重启消失；B-1 依修正后退回 +12s 仍取 +20s",
-          by_id["B-2"]["restart"] is None
-          and by_id["B-1"]["restart"] is not None
-          and near(by_id["B-1"]["restart"]["return_at"], t0 + timedelta(seconds=12))
-          and near(by_id["B-1"]["restart"]["restart_at"], t0 + timedelta(seconds=20))
-          and by_id["B-1"]["restart"]["return_observation_id"] == r_b1,
-          f"B1={by_id['B-1']['restart']} B2={by_id['B-2']['restart']}")
+    # 再受理两单，制造待办顺序：n2（A-2）、old_a3（A-3 旧通知）
+    st, body = call("POST", "/api/applications",
+                    {"notice_id": n2["id"], "statement": "A-2 异议", "submitted_by": "A-2-team"})
+    app2 = body["application"]
+    check("C8 A-2 申请受理", st == 201 and app2["status"] == "open")
+    time.sleep(0.02)
+    st, body = call("POST", "/api/applications",
+                    {"notice_id": old_a3, "statement": "A-3 异议", "submitted_by": "A-3-team"})
+    app3 = body["application"]
+    check("C9 A-3 凭旧通知申请受理（移除又加回不影响旧通知期限）", st == 201)
+    st, body = call("GET", "/api/applications?status=open")
+    open_ids = [a["id"] for a in body["applications"]]
+    check("C10  待办按受理顺序返回", open_ids == [app1["id"], app2["id"], app3["id"]], str(open_ids))
 
-    s, p = call("GET", "/api/flag/status")
-    check("B12 旗仍为 lowered（以入账凭条为准），但实时条件已不满足",
-          p["flag_state"] == "lowered" and p["receipt"]["id"] == rid
-          and p["conditions"]["conditions_met"] is False,
-          f"flag={p['flag_state']} receipt={p['receipt']['id'] if p.get('receipt') else None}")
+    # 新通知 n1_new 没有申请，仍可单独受理（与旧通知互不影响）
+    st, body = call("POST", "/api/applications",
+                    {"notice_id": n1_new["id"], "statement": "对新通知的异议"})
+    app4 = body["application"]
+    check("C11 同船另一份新通知可独立申请", st == 201 and app4["notice_id"] == n1_new["id"])
 
-    # 旧依据失效后重报同一确认（同幂等键）-> 原凭条
-    s, p = call("POST", "/api/flag/lower", {
-        "idempotency_key": key, "confirmed_by": "later-reporter", "note": "重报",
-    })
-    r2 = p.get("receipt", {})
-    check("B13 旧依据失效后重报返回原凭条 200/replayed",
-          s == 200 and p.get("replayed") is True and r2.get("id") == rid,
-          f"status={s} replayed={p.get('replayed')} id={r2.get('id')}")
-    check("B14 原凭条理由与冻结观察保持首次入账内容",
-          r2.get("reason") == "all_returned"
-          and r2.get("confirmed_at") == receipt["confirmed_at"]
-          and r2.get("requested_by") == "verify-flow"
-          and any(o["id"] == r_b2 and near(o["observed_at"], t0 + timedelta(seconds=15))
-                  for o in r2["snapshot"]["observations"])
-          and any(o["id"] == r_b1 and near(o["observed_at"], t0 + timedelta(seconds=10))
-                  and o["source"] == "field"
-                  for o in r2["snapshot"]["observations"]),
-          "快照中的 r_b2=+15s、r_b1=+10s/field 应为首次入账原样")
+    # ------------------------------------------------ D. 裁判办结
+    print("\n=== 场景 D：裁判查原通知与办结 ===")
+    st, body = call("GET", f"/api/applications/{app1['id']}")
+    check("D1 裁判凭申请号查到申请与原通知",
+          st == 200 and body["application"]["notice"]["id"] == n1["id"]
+          and body["application"]["notice"]["snapshot"]["decision"]["restarted"] is True)
+    st, body = call("GET", "/api/applications/apn_missing")
+    check("D2 不存在的申请号 -> 404", st == 404 and err_code(body) == "APPLICATION_NOT_FOUND")
+    st, body = call("POST", f"/api/applications/{app1['id']}/close",
+                    {"resolution": "upheld", "resolution_note": "录像复核后异议成立", "handled_by": "judge-1"})
+    check("D3 办结成功，状态 closed", st == 200 and body["application"]["status"] == "closed"
+          and body["application"]["resolution"] == "upheld" and body["application"]["closed_at"])
+    st, body = call("POST", f"/api/applications/{app1['id']}/close", {})
+    check("D4 重复办结 -> 409", st == 409 and err_code(body) == "APPLICATION_ALREADY_CLOSED")
+    st, body = call("GET", "/api/applications?status=closed")
+    check("D5 已办结列表含该申请且保留原通知快照",
+          body["count"] == 1 and body["applications"][0]["id"] == app1["id"]
+          and body["applications"][0]["notice"]["id"] == n1["id"])
+    # 空体办结
+    st, body = call("POST", f"/api/applications/{app2['id']}/close")
+    check("D6 空 body 也可办结（默认 resolution=other）",
+          st == 200 and body["application"]["status"] == "closed"
+          and body["application"]["resolution"] == "other")
 
-    # 换一个新幂等键重报，仍返回同一条原凭条
-    s, p = call("POST", "/api/flag/lower", {"idempotency_key": "verify-b-key-DIFFERENT"})
-    check("B15 更换幂等键重报仍返回唯一原凭条",
-          s == 200 and p.get("replayed") is True and p["receipt"]["id"] == rid,
-          f"status={s} id={p.get('receipt', {}).get('id')}")
+    # ------------------------------------------------ E. 交班清单
+    print("\n=== 场景 E：交班清单（快照、分批、办结留痕、另开新单） ===")
+    # 当前 open：app3、app4（app1/app2 已办结）。先开第一份清单
+    st, sheet1 = call("POST", "/api/handover/sheets", {"note": "白班交夜班"})
+    check("E1 开单 201，快照 2 个待办", st == 201 and sheet1["sheet"]["item_count"] == 2)
+    sheet1_id = sheet1["sheet"]["id"]
+    check("E2 首批按受理顺序编号 app3=1, app4=2",
+          [i["application_id"] for i in sheet1["items"]] == [app3["id"], app4["id"]]
+          and [i["seq"] for i in sheet1["items"]] == [1, 2])
+    check("E3 清单行带开单时状态快照 open", all(i["status_snapshot"] == "open" for i in sheet1["items"]))
 
-    s, p = call("GET", "/api/flag/receipt")
-    check("B16 GET /api/flag/receipt 即原凭条", s == 200 and p["receipt"]["id"] == rid,
-          f"status={s}")
+    # 分批返回：limit=1 第一页
+    st, page1 = call("GET", f"/api/handover/sheets/{sheet1_id}?limit=1")
+    check("E4 分批第一页返回 1 行且给出 next_cursor=1",
+          st == 200 and page1["returned"] == 1 and page1["next_cursor"] == 1
+          and page1["items"][0]["seq"] == 1)
+    st, page2 = call("GET", f"/api/handover/sheets/{sheet1_id}?limit=1&after_seq=1")
+    check("E5 第二页接续序号 2，无更多时 next_cursor=null",
+          st == 200 and [i["seq"] for i in page2["items"]] == [2] and page2["next_cursor"] is None)
+    st, page3 = call("GET", f"/api/handover/sheets/{sheet1_id}?after_seq=2")
+    check("E6 越界续查返回空页", page3["returned"] == 0 and page3["items"] == [])
 
-    s, p = call("GET", "/api/flag/receipts")
-    check("B17 凭条表始终只有一条", s == 200 and len(p["receipts"]) == 1,
-          f"count={len(p.get('receipts', []))}")
+    # 交班期间办结 app3：受理/办结照常，原清单仍保留该申请
+    st, _ = call("POST", f"/api/applications/{app3['id']}/close",
+                 {"resolution": "rejected", "handled_by": "judge-2"})
+    check("E7 交班期间照常办结 app3", st == 200)
+    st, body = call("GET", f"/api/handover/sheets/{sheet1_id}")
+    items = body["items"]
+    row3 = next(i for i in items if i["application_id"] == app3["id"])
+    check("E8 已办结申请仍留在原清单（快照行不变）",
+          row3["status_snapshot"] == "open" and row3["seq"] == 1)
+    check("E9 清单行同时给出实时状态 closed 便于接班核对",
+          row3["current_status"] == "closed" and row3["current_resolution"] == "rejected")
+    row4 = next(i for i in items if i["application_id"] == app4["id"])
+    check("E10 未办结申请实时状态仍为 open", row4["current_status"] == "open")
 
-    s, p = call("GET", "/api/flag/attempts")
-    outcomes = [a["outcome"] for a in p["attempts"]]
-    check("B18 裁定痕迹完整：含 rejected/accepted/replayed",
-          "rejected" in outcomes and "accepted" in outcomes and outcomes.count("replayed") >= 2,
-          f"outcomes={outcomes}")
+    # 查最新待办须另开一份清单：只剩 app4
+    st, sheet2 = call("POST", "/api/handover/sheets", {"note": "夜班续查"})
+    check("E11 另开新清单只含当前待办 1 单",
+          st == 201 and sheet2["sheet"]["item_count"] == 1
+          and sheet2["items"][0]["application_id"] == app4["id"])
+    check("E12 新清单序号重新从 1 开始", sheet2["items"][0]["seq"] == 1)
+    st, body = call("GET", "/api/handover/sheets")
+    check("E13 清单列表保留两份（最近在前）",
+          body["count"] == 2 and body["sheets"][0]["id"] == sheet2["sheet"]["id"])
+    st, body = call("GET", "/api/handover/sheets/sht_missing")
+    check("E14 不存在的清单号 -> 404", st == 404 and err_code(body) == "SHEET_NOT_FOUND")
 
+    # 空待办也可开单（空清单）
+    call("POST", f"/api/applications/{app4['id']}/close", {})
+    st, body = call("POST", "/api/handover/sheets", {})
+    check("E15 无待办时开单得到空清单", st == 201 and body["sheet"]["item_count"] == 0 and body["items"] == [])
 
-# ---------------------------------------------------------------- 场景 D
+    # ------------------------------------------------ F. 并发
+    print("\n=== 场景 F：并发下每通知号至多一单、无 5xx ===")
+    call("POST", "/api/recall/boats", {"boat_id": "F-1"})
+    tf = datetime.now(UTC)
+    call("POST", "/api/observations",
+         {"boat_id": "F-1", "kind": "return", "observed_at": iso(tf + timedelta(seconds=5))})
+    call("POST", "/api/observations",
+         {"boat_id": "F-1", "kind": "outward", "observed_at": iso(tf + timedelta(seconds=8))})
+    st, body = call("POST", "/api/notices", {"boat_id": "F-1"})
+    fnid = body["notices"][0]["id"]
 
-def scenario_list_correction_and_time() -> None:
-    print("\n=== 场景 D：单条改删、名单更正、四分钟时间条件 ===")
+    errors_status: list[int] = []
 
-    # D0 单条 PATCH / DELETE 与软删除可见性
-    reset()
-    t0 = server_now() - timedelta(seconds=120)
-    call("POST", "/api/race/start", {"start_time": iso(t0)})
-    call("POST", "/api/recall/boats", {"boat_id": "CR-1"})
-    s, p = call("POST", "/api/observations", {
-        "boat_id": "CR-1", "kind": "return", "observed_at": iso(t0 + timedelta(seconds=10))})
-    oid = p["observation"]["id"]
-    s, p = call("PATCH", f"/api/observations/{oid}", {"note": "单条更正备注", "source": "manual"})
-    check("D0a PATCH 单条观察生效", s == 200 and p["observation"]["note"] == "单条更正备注"
-          and p["observation"]["source"] == "manual", f"status={s}")
-    s, _ = call("DELETE", f"/api/observations/{oid}")
-    check("D0b DELETE 单条观察成功", s == 200, f"status={s}")
-    s, p = call("GET", "/api/observations?boat_id=CR-1")
-    check("D0c 默认列表排除已删除", s == 200 and p["count"] == 0, f"count={p.get('count')}")
-    s, p = call("GET", "/api/observations?boat_id=CR-1&include_deleted=true")
-    check("D0d include_deleted 可见软删记录与 deleted_at",
-          s == 200 and p["count"] == 1 and p["observations"][0]["deleted_at"],
-          f"payload={p.get('observations')}")
+    def submit(_: int) -> None:
+        st, _ = call("POST", "/api/applications",
+                     {"notice_id": fnid, "statement": f"并发申请 {_}", "submitted_by": f"t{_}"})
+        errors_status.append(st)
 
-    # D1 名单更正：D-2 未退回 -> 409；从名单移除 D-2 后，在列船全部退回 -> 可确认
-    reset()
-    t0 = server_now() - timedelta(seconds=30)
-    call("POST", "/api/race/start", {"start_time": iso(t0)})
-    s, p = call("PUT", "/api/recall/list", {"boats": [{"boat_id": "D-1", "note": "整单登记"}, "D-2"]})
-    check("D1a PUT 整单替换名单为 D-1/D-2", s == 200 and {b["boat_id"] for b in p["boats"]} == {"D-1", "D-2"},
-          f"status={s}")
-    call("POST", "/api/observations", {"boat_id": "D-1", "kind": "return",
-                                       "observed_at": iso(t0 + timedelta(seconds=10))})
-    s, p = call("POST", "/api/flag/lower", {"idempotency_key": "d-key-1"})
-    check("D1b D-2 未退回时确认被拒", s == 409 and p["error"]["code"] == "CONDITIONS_NOT_MET"
-          and p["error"]["details"]["not_returned"] == ["D-2"], f"status={s}")
-    s, p = call("DELETE", "/api/recall/boats/D-2")
-    check("D1c 从名单更正移除 D-2", s == 200 and p["removed"] is True, f"status={s}")
-    s, p = call("GET", "/api/recall/return-status")
-    check("D1d 名单更正后在列船 D-1 已退回 -> 条件满足",
-          p["all_returned_condition_met"] is True and p["not_returned"] == [],
-          f"not_returned={p.get('not_returned')}")
-    s, p = call("POST", "/api/flag/lower", {"idempotency_key": "d-key-1"})
-    check("D1e 确认成功，凭条名单只含 D-1",
-          s == 201 and p["receipt"]["reason"] == "all_returned"
-          and {b["boat_id"] for b in p["receipt"]["snapshot"]["ocs_list"]} == {"D-1"},
-          f"status={s} reason={p.get('receipt', {}).get('reason')}")
-    rid_d1 = p["receipt"]["id"]
-    # 之后又把 D-2 更正回名单：实时判定再次出现未退回，但原凭条不动
-    s, p = call("PUT", "/api/recall/list", {"boats": ["D-1", "D-2"]})
-    check("D1f 名单再次更正加回 D-2", s == 200 and len(p["boats"]) == 2, f"status={s}")
-    s, p = call("GET", "/api/flag/status")
-    check("D1g 实时评估变为 D-2 未退回，但旗仍 lowered 且原凭条不变",
-          p["conditions"]["not_returned"] == ["D-2"] and p["flag_state"] == "lowered"
-          and p["receipt"]["id"] == rid_d1, f"state={p['flag_state']}")
-    s, p = call("POST", "/api/flag/lower", {})
-    check("D1h 无参重报返回 D1 原凭条",
-          s == 200 and p["replayed"] is True and p["receipt"]["id"] == rid_d1,
-          f"status={s} id={p.get('receipt', {}).get('id')}")
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        list(pool.map(submit, range(8)))
+    check("F1 并发申请状态码仅 201/409，无传输错误与 5xx",
+          all(s in (201, 409) for s in errors_status), str(sorted(errors_status)))
+    check("F2 同一通知号并发下恰好受理一单", errors_status.count(201) == 1)
+    st, body = call("GET", "/api/applications")
+    check("F3 该通知号在库中只有一条申请",
+          sum(1 for a in body["applications"] if a["notice_id"] == fnid) == 1)
 
-    # D2 发令满 4 分钟：即使抢线船没有任何退回观察，也可按时间条件确认
-    reset()
-    t0 = server_now() - timedelta(seconds=300)
-    call("POST", "/api/race/start", {"start_time": iso(t0)})
-    call("POST", "/api/recall/boats", {"boat_id": "D-TIME"})
-    s, p = call("POST", "/api/flag/lower", {"idempotency_key": "d-time-key"})
-    check("D2a 满 4 分钟且无退回观察 -> reason=time_4min",
-          s == 201 and p["receipt"]["reason"] == "time_4min"
-          and p["receipt"]["reason_detail"]["time_condition_met"] is True
-          and p["receipt"]["reason_detail"]["all_returned_condition_met"] is False,
-          f"status={s} reason={p.get('receipt', {}).get('reason')}")
-    s, p = call("POST", "/api/flag/lower", {"idempotency_key": "d-time-key"})
-    check("D2b 同键重放原凭条", s == 200 and p["replayed"] is True
-          and p["receipt"]["reason"] == "time_4min", f"status={s}")
+    # 并发办结同一条申请：恰好一次 200
+    f_app = next(a for a in body["applications"] if a["notice_id"] == fnid)
+    close_status: list[int] = []
 
-    # D3 两个条件同时满足 -> reason=both
-    reset()
-    t0 = server_now() - timedelta(seconds=300)
-    call("POST", "/api/race/start", {"start_time": iso(t0)})
-    call("POST", "/api/recall/boats", {"boat_id": "D-BOTH"})
-    call("POST", "/api/observations", {"boat_id": "D-BOTH", "kind": "return",
-                                       "observed_at": iso(t0 + timedelta(seconds=60))})
-    s, p = call("POST", "/api/flag/lower", {"idempotency_key": "d-both-key"})
-    check("D3 时间与全部退回同时满足 -> reason=both",
-          s == 201 and p["receipt"]["reason"] == "both",
-          f"status={s} reason={p.get('receipt', {}).get('reason')}")
+    def close_it(_: int) -> None:
+        st, _ = call("POST", f"/api/applications/{f_app['id']}/close", {})
+        close_status.append(st)
 
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        list(pool.map(close_it, range(6)))
+    check("F4 并发办结恰好一次成功，其余 409",
+          close_status.count(200) == 1 and all(s in (200, 409) for s in close_status),
+          str(sorted(close_status)))
 
-# ---------------------------------------------------------------- 场景 C
+    # 并发开清单不串号、不报错
+    sheet_status: list[int] = []
 
-def scenario_concurrency() -> None:
-    print("\n=== 场景 C：批次核对期间现场并发报退回/过线/确认 ===")
-    reset()
-    t0 = server_now() - timedelta(seconds=30)
-    call("POST", "/api/race/start", {"start_time": iso(t0)})
-    call("POST", "/api/recall/boats", {"boat_id": "C-1"})
+    def open_sheet(_: int) -> None:
+        st, _ = call("POST", "/api/handover/sheets", {"note": f"并发清单 {_}"})
+        sheet_status.append(st)
 
-    statuses: list[tuple[str, int]] = []
-    transport_errors: list[str] = []
-    create_ok = {"n": 0}
-    lock = threading.Lock()
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        list(pool.map(open_sheet, range(4)))
+    check("F5 并发开清单全部 201", sheet_status == [201] * 4, str(sheet_status))
 
-    def post_return(i: int):
-        s, p = call("POST", "/api/observations", {
-            "boat_id": "C-1", "kind": "return",
-            "observed_at": iso(t0 + timedelta(seconds=5 + i)), "source": "field",
-        })
-        with lock:
-            statuses.append(("return", s))
-            if s == 201:
-                create_ok["n"] += 1
-            elif s == 0:
-                transport_errors.append(str(p))
-
-    def post_cross(i: int):
-        s, p = call("POST", "/api/observations", {
-            "boat_id": "C-1", "kind": "outward",
-            "observed_at": iso(t0 + timedelta(seconds=10 + i)), "source": "field",
-        })
-        with lock:
-            statuses.append(("outward", s))
-            if s == 201:
-                create_ok["n"] += 1
-            elif s == 0:
-                transport_errors.append(str(p))
-
-    def post_lower(i: int):
-        s, p = call("POST", "/api/flag/lower", {"idempotency_key": f"conc-key-{i}"})
-        with lock:
-            statuses.append(("lower", s))
-            if s == 0:
-                transport_errors.append(str(p))
-
-    def post_batch():
-        s, p = call("POST", "/api/observations/batch", {"operations": [
-            {"op": "create", "boat_id": "C-1", "kind": "return",
-             "observed_at": iso(t0 + timedelta(seconds=1))},
-            {"op": "create", "boat_id": "C-1", "kind": "outward",
-             "observed_at": iso(t0 + timedelta(seconds=28))},
-        ]})
-        with lock:
-            statuses.append(("batch", s))
-            if s == 200:
-                create_ok["n"] += 2
-            elif s == 0:
-                transport_errors.append(str(p))
-
-    def get_status():
-        s, _ = call("GET", "/api/recall/return-status")
-        with lock:
-            statuses.append(("status", s))
-
-    tasks = []
-    with ThreadPoolExecutor(max_workers=14) as pool:
-        for i in range(5):
-            tasks.append(pool.submit(post_return, i))
-            tasks.append(pool.submit(post_cross, i))
-        for i in range(3):
-            tasks.append(pool.submit(post_lower, i))
-        tasks.append(pool.submit(post_batch))
-        tasks.append(pool.submit(get_status))
-        tasks.append(pool.submit(get_status))
-        for fut in tasks:
-            fut.result()
-
-    bad_5xx = [k for k, s in statuses if s >= 500]
-    lower_codes = sorted(s for k, s in statuses if k == "lower")
-    check("C1 并发请求无传输错误、无 5xx",
-          not transport_errors and not bad_5xx,
-          f"transport_errors={transport_errors[:2]} 5xx={bad_5xx}")
-    check("C2 并发降旗只可能是 201/200/409（条件竞争由事务串行化）",
-          all(s in (200, 201, 409) for s in lower_codes), f"lower codes={lower_codes}")
-
-    s, p = call("GET", "/api/observations?boat_id=C-1")
-    check("C3 并发写入无丢失（记录数=成功创建数 12）",
-          s == 200 and p["count"] == create_ok["n"] == 12,
-          f"db_count={p.get('count')} create_ok={create_ok['n']}")
-
-    # 收尾再确认一次：要么重放已有凭条，要么此刻条件满足首次入账
-    s, p = call("POST", "/api/flag/lower")
-    check("C4 收尾确认返回 200/201", s in (200, 201), f"status={s} payload={p}")
-    s, p = call("GET", "/api/flag/receipts")
-    check("C5 并发后单场仍只有一条原凭条", s == 200 and len(p["receipts"]) == 1,
-          f"count={len(p.get('receipts', []))}")
-    s, p = call("GET", "/api/flag/status")
-    check("C6 最终挂旗状态为 lowered", s == 200 and p["flag_state"] == "lowered",
-          f"flag={p.get('flag_state')}")
+    # ------------------------------------------------ G. 元信息
+    print("\n=== 场景 G：元信息与文档 ===")
+    st, body = call("GET", "/health")
+    check("G1 /health 200 且带 server_time", st == 200 and bool(body.get("server_time")))
+    st, body = call("GET", "/api/time")
+    check("G2 /api/time 带窗口秒数", st == 200 and body["application_window_seconds"] == 1200)
+    st, html = call_raw("GET", "/docs")
+    check("G3 /docs 可打开（Swagger UI HTML）", st == 200 and "swagger" in html.lower())
+    st, body = call("GET", "/openapi.json")
+    paths = body.get("paths", {})
+    expected_paths = {
+        "/health", "/api/time", "/api/race", "/api/race/start", "/api/admin/reset",
+        "/api/recall/list", "/api/recall/boats", "/api/recall/boats/{boat_id}",
+        "/api/observations", "/api/observations/{obs_id}",
+        "/api/scoring/restart-times",
+        "/api/notices", "/api/notices/{notice_id}",
+        "/api/applications", "/api/applications/{app_id}",
+        "/api/applications/{app_id}/close",
+        "/api/handover/sheets", "/api/handover/sheets/{sheet_id}",
+    }
+    missing = expected_paths - set(paths)
+    check("G4 OpenAPI 含全部预期路径", not missing, f"missing={sorted(missing)}")
 
 
 def main() -> int:
-    print(f"BASE_URL = {BASE}")
     if not wait_health():
-        print("服务健康检查失败：请先启动服务（docker compose up 或 uvicorn app.main:app）")
+        print(f"服务 {BASE} 不可达，放弃核对")
         return 2
-
     started = time.time()
-    scenario_reverse_backfill()
-    scenario_receipt_invalidated_basis()
-    scenario_list_correction_and_time()
-    scenario_concurrency()
-    elapsed = time.time() - started
-
-    passed = sum(1 for r in results if r["ok"])
-    failed = len(results) - passed
-    summary = {"base_url": BASE, "elapsed_seconds": round(elapsed, 2),
-               "passed": passed, "failed": failed, "results": results}
-    try:
-        REPORT_PATH.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
-        print(f"\n报告已写入 {REPORT_PATH}")
-    except OSError:
-        pass
-
-    print(f"\n==== 核对结果：{passed} PASS / {failed} FAIL（{elapsed:.1f}s）====")
-    return 0 if failed == 0 else 1
+    if MODE == "expiry":
+        run_expiry()
+    else:
+        run_full()
+    report = {
+        "base_url": BASE,
+        "mode": MODE,
+        "total": len(results),
+        "passed": sum(1 for r in results if r["ok"]),
+        "failed": _failures,
+        "elapsed_seconds": round(time.time() - started, 3),
+        "results": results,
+    }
+    REPORT_PATH.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(f"\n==== {report['passed']} PASS / {report['failed']} FAIL "
+          f"（共 {report['total']} 项，{report['elapsed_seconds']}s）；报告 {REPORT_PATH}")
+    return 1 if _failures else 0
 
 
 if __name__ == "__main__":
